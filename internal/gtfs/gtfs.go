@@ -63,6 +63,7 @@ type Pattern struct {
 // group platforms under one roof.
 type Stop struct {
 	Name   string
+	Code   string // stop_code, the number on the pole
 	LL     geo.LL
 	Parent string // parent_station, "" when the stop stands alone
 }
@@ -184,7 +185,7 @@ func loadFiles(files map[string]opener, path string, coverFrac float64,
 		go func() {
 			defer wg.Done()
 			stopsErr = eachRowCols(sf,
-				[]string{"stop_id", "stop_lat", "stop_lon", "stop_name", "parent_station"},
+				[]string{"stop_id", "stop_lat", "stop_lon", "stop_name", "parent_station", "stop_code"},
 				func(v []string) {
 					lat, e1 := strconv.ParseFloat(v[1], 64)
 					lon, e2 := strconv.ParseFloat(v[2], 64)
@@ -192,7 +193,7 @@ func loadFiles(files map[string]opener, path string, coverFrac float64,
 						// cloned: a kept field pins its whole source row
 						sid := strings.Clone(v[0])
 						stopLL[sid] = geo.LL{Lon: lon, Lat: lat}
-						feed.Stops[sid] = Stop{Name: strings.Clone(v[3]),
+						feed.Stops[sid] = Stop{Name: strings.Clone(v[3]), Code: strings.Clone(v[5]),
 							LL: geo.LL{Lon: lon, Lat: lat}, Parent: strings.Clone(v[4])}
 					}
 				})

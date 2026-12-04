@@ -45,6 +45,7 @@ import (
 type OSMStop struct {
 	ID      string // "node/12345" — the id parchment looks up
 	Name    string
+	Ref     string // the stop code on the sign, when mapped
 	LL      geo.LL
 	Classes map[string]bool // portolan class names this stop can serve
 	// Station: this object is the station as a PLACE
@@ -176,11 +177,12 @@ func LoadOSMStops(path string) ([]OSMStop, error) {
 	out := make([]OSMStop, 0, len(fc.Features))
 	for _, f := range fc.Features {
 		name, _ := f.Props["name"].(string)
+		ref, _ := f.Props["ref"].(string)
 		if strings.TrimSpace(name) == "" || len(f.Geometry.Coordinates) < 2 {
 			continue
 		}
 		out = append(out, OSMStop{
-			ID: f.ID, Name: name,
+			ID: f.ID, Name: name, Ref: strings.TrimSpace(ref),
 			LL:      geo.LL{Lon: f.Geometry.Coordinates[0], Lat: f.Geometry.Coordinates[1]},
 			Classes: osmStopClasses(f.Props),
 			Station: osmStopIsStation(f.Props),

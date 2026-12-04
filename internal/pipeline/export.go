@@ -538,13 +538,12 @@ func mergeDirections(r io.Reader, w io.Writer, dirs map[dirKey]string) error {
 	return cw.Error()
 }
 
-// renameExportStops gives the exported zips' stops.txt the names the map
-// shows: names maps a stop id, as loadFeeds prefixed it ("f1:GCT" for an
-// overlay), to its OSM sign name. It runs after the station stage, which
-// is where those names are decided, and rewrites only stop_name; every
-// other entry is copied through untouched. Returns how many stops changed.
-func renameExportStops(dir, gtfsList string, names map[string]string) (int, error) {
-	if len(names) == 0 {
+// fixExportStops writes the OSM names and pole positions into the
+// exported zips' stops.txt. fixes is keyed by stop id as loadFeeds
+// prefixed it ("f1:GCT" for an overlay); every other entry is copied
+// through untouched. Returns how many stops changed.
+func fixExportStops(dir, gtfsList string, fixes map[string]stopFix) (int, error) {
+	if len(fixes) == 0 {
 		return 0, nil
 	}
 	total := 0
@@ -557,7 +556,7 @@ func renameExportStops(dir, gtfsList string, names map[string]string) (int, erro
 		if fi > 0 {
 			prefix = fmt.Sprintf("f%d:", fi)
 		}
-		n, err := renameStopsInZip(out, func(id string) string { return names[prefix+id] })
+		n, err := fixStopsInZip(out, func(id string) stopFix { return fixes[prefix+id] })
 		if err != nil {
 			return total, fmt.Errorf("%s: %w", out, err)
 		}
@@ -566,7 +565,7 @@ func renameExportStops(dir, gtfsList string, names map[string]string) (int, erro
 	return total, nil
 }
 
-func renameStopsInZip(path string, nameOf func(string) string) (int, error) {
+func fixStopsInZip(path string, fixOf func(string) stopFix) (int, error) {
 	zr, err := zip.OpenReader(path)
 	if err != nil {
 		return 0, err
@@ -599,7 +598,7 @@ func renameStopsInZip(path string, nameOf func(string) string) (int, error) {
 			f.Close()
 			return 0, err
 		}
-		changed, err = renameStopRows(r, w, nameOf)
+		changed, err = fixStopRows(r, w, fixOf)
 		r.Close()
 		if err != nil {
 			f.Close()
@@ -619,9 +618,9 @@ func renameStopsInZip(path string, nameOf func(string) string) (int, error) {
 	return changed, os.Rename(tmp, path)
 }
 
-// renameStopRows copies stops.txt, replacing stop_name wherever nameOf
-// has one for the row's stop_id.
-func renameStopRows(r io.Reader, w io.Writer, nameOf func(string) string) (int, error) {
+// fixStopRows copies stops.txt, applying fixOf's name and position to
+// the row of each stop_id it has one for.
+func fixStopRows(r io.Reader, w io.Writer, fixOf func(string) stopFix) (int, error) {
 	cr := csv.NewReader(bomless(r))
 	cr.FieldsPerRecord = -1
 	cr.LazyQuotes = true
@@ -630,18 +629,23 @@ func renameStopRows(r io.Reader, w io.Writer, nameOf func(string) string) (int, 
 	if err != nil {
 		return 0, err
 	}
-	idCol, nameCol := -1, -1
+	col := map[string]int{}
 	for i, h := range header {
-		switch strings.TrimSpace(h) {
-		case "stop_id":
-			idCol = i
-		case "stop_name":
-			nameCol = i
-		}
+		col[strings.TrimSpace(h)] = i
 	}
+	idCol, hasID := col["stop_id"]
 	if err := cw.Write(header); err != nil {
 		return 0, err
 	}
+	set := func(row []string, name, v string) bool {
+		i, ok := col[name]
+		if !ok || i >= len(row) || row[i] == v {
+			return false
+		}
+		row[i] = v
+		return true
+	}
+	coord := func(v float64) string { return strconv.FormatFloat(v, 'f', -1, 64) }
 	changed := 0
 	for {
 		row, err := cr.Read()
@@ -651,9 +655,15 @@ func renameStopRows(r io.Reader, w io.Writer, nameOf func(string) string) (int, 
 		if err != nil {
 			return changed, err
 		}
-		if idCol >= 0 && nameCol >= 0 && idCol < len(row) && nameCol < len(row) {
-			if n := nameOf(strings.TrimSpace(row[idCol])); n != "" && n != row[nameCol] {
-				row[nameCol] = n
+		if hasID && idCol < len(row) {
+			fx := fixOf(strings.TrimSpace(row[idCol]))
+			did := fx.Name != "" && set(row, "stop_name", fx.Name)
+			if fx.Moved {
+				lat := set(row, "stop_lat", coord(fx.LL.Lat))
+				lon := set(row, "stop_lon", coord(fx.LL.Lon))
+				did = did || lat || lon
+			}
+			if did {
 				changed++
 			}
 		}

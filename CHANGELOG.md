@@ -5,6 +5,17 @@ still allowed to move between minor versions, and when it does it is said
 here plainly — a downstream renderer that pins pixel diffs cares about
 that more than it cares about the API.
 
+## Unreleased
+
+### Bus stops stand on their OSM poles
+
+The corrected export renamed stops from OSM but kept the feed's
+coordinates, so a misplaced stop sent riders to the wrong corner: Via's
+Boulder HOP files Folsom & Goss 67 m up the block. A bus stop matched to
+an OSM pole now takes the pole's position too. A pole whose `ref` is the
+stop's code places it outright; a pole whose `ref` names another stop
+never does. Denver's RTD moves 3,619 of 7,313 bus stops, median 3 m.
+
 ## 0.6.4
 
 ### Bus stops take OSM names without a street layer
