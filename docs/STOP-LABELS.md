@@ -363,12 +363,31 @@ renames of eleven cities are unchanged.
 
 The map labels were the only place an OSM name ever reached. The
 corrected GTFS export now carries it: once stations and bus stops are
-named, `renameExportStops` rewrites `stop_name` in each exported zip's
-stops.txt for every stop whose station took its OSM name. Barrelman
-imports those zips and rebuilds MOTIS from them, so trip itineraries,
-departure boards, route stop lists, Ask and offline timetables name a
-stop exactly as the map does. A station that kept its feed name changes
-nothing.
+named, `fixExportStops` rewrites each exported zip's stops.txt: `stop_name`
+for every stop whose station took its OSM name, and `stop_lat`/`stop_lon`
+for every bus stop placed on its OSM pole. Barrelman imports those zips
+and rebuilds MOTIS from them, so trip itineraries, departure boards,
+route stop lists, Ask and offline timetables name a stop exactly as the
+map does, and send riders to the pole rather than to where the feed
+filed it. A station that kept its feed name changes nothing.
+
+A bus stop moves onto a pole when:
+
+- the pole's `ref` is the stop's `stop_code`, within the 250 m match
+  radius. Past 45 m the names must also agree, because a pole left behind
+  when the agency moved a stop keeps the code and the old cross street
+  (RTD's 20522 is at Larimer & 21st; OSM's pole is still at 20th).
+- or the name matcher paired them, the pole's `ref` doesn't name another
+  stop, and OSM maps at least as many poles of that name nearby as the
+  feed files stops. One pole for both directions of a corner can't say
+  which side either stop is on, so neither moves.
+
+Rail platforms stay where the feed put them: a station merges many
+platforms, and its OSM node is one point.
+
+Measured on Denver: RTD moves 3,619 of 7,313 bus stops (median 3 m, p99
+65 m). Via's Boulder HOP moves 59 of 148, including Folsom & Goss, which
+the feed files 67 m up the block.
 
 **Transitland onestop ids are reachable but not wired.** `GET /stops?
 feed_onestop_id=…` returns `onestop_id` alongside the feed's own

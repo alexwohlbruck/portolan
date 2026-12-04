@@ -1,8 +1,11 @@
 package pipeline
 
 import (
+	"math"
 	"sort"
+	"strings"
 
+	"github.com/alexwohlbruck/portolan/internal/geo"
 	"github.com/alexwohlbruck/portolan/internal/gtfs"
 	"github.com/alexwohlbruck/portolan/internal/mode"
 )
@@ -81,6 +84,117 @@ func signNames(groups ...[]Station) map[string]string {
 				out[sid] = s.Name
 			}
 		}
+	}
+	return out
+}
+
+// polePositions places bus stops on their OSM poles, keyed by stop id as
+// loadFeeds prefixed it. A pole whose ref is the stop's code is that
+// stop, though past osmSureM its name must agree too: a pole left behind
+// when the agency moved the stop keeps the code and the old cross street.
+// A pole carrying a different code is another stop, however alike the
+// names. Otherwise a name match is
+// trusted only where OSM maps at least as many poles of the name around
+// that pole as the feed files stops: one pole for both directions of a
+// corner cannot say which side either stop is on.
+func polePositions(stops []Station, ostops []OSMStop, stopOf func(stopID string) gtfs.Stop) map[string]geo.LL {
+	ocorp := make([][]string, len(ostops))
+	for i := range ostops {
+		ocorp[i] = ostops[i].toks
+	}
+	fcorp := make([][]string, len(stops))
+	for i, s := range stops {
+		if len(s.StopIDs) == 1 {
+			fcorp[i] = nameTokens(stopOf(s.StopIDs[0]).Name)
+		}
+	}
+	idf, exp := idfOf(fcorp, ocorp), newExpansions(ocorp)
+	agree := func(feed []string, o OSMStop) bool {
+		ca, cb, swapped := nameCover(feed, o.toks, idf, exp.plausible)
+		return !swapped && math.Min(ca, cb) >= busAgree
+	}
+	byID := map[string]OSMStop{}
+	byRef := map[string][]OSMStop{}
+	poles := map[string][]geo.LL{}
+	for _, o := range ostops {
+		byID[o.ID] = o
+		if !o.Classes["bus"] {
+			continue
+		}
+		if o.Ref != "" {
+			byRef[o.Ref] = append(byRef[o.Ref], o)
+		}
+		k := strings.Join(o.toks, " ")
+		poles[k] = append(poles[k], o.LL)
+	}
+	filed := map[string][]geo.LL{}
+	for _, s := range stops {
+		filed[s.Name] = append(filed[s.Name], s.LL)
+	}
+	near := func(pts []geo.LL, at geo.LL) int {
+		n := 0
+		for _, p := range pts {
+			if metersBetween(p, at) <= busSiblingM {
+				n++
+			}
+		}
+		return n
+	}
+	out := map[string]geo.LL{}
+	for i, s := range stops {
+		if len(s.StopIDs) != 1 {
+			continue
+		}
+		id := s.StopIDs[0]
+		code := stopOf(id).Code
+		if pole, d, ok := poleByRef(byRef[code], s.LL); ok {
+			if d <= osmSureM || agree(fcorp[i], pole) {
+				out[id] = pole.LL
+			}
+			continue
+		}
+		pole, ok := byID[s.OSMID]
+		if !ok || (pole.Ref != "" && code != "" && pole.Ref != code) {
+			continue
+		}
+		if near(filed[s.Name], pole.LL) > near(poles[strings.Join(pole.toks, " ")], pole.LL) {
+			continue
+		}
+		out[id] = pole.LL
+	}
+	return out
+}
+
+// poleByRef is the nearest pole carrying the stop's code within match
+// range. Codes are only unique per operator, so a far one is another
+// network's.
+func poleByRef(cands []OSMStop, at geo.LL) (OSMStop, float64, bool) {
+	var best OSMStop
+	bestD, found := osmMatchRadiusM, false
+	for _, o := range cands {
+		if d := metersBetween(o.LL, at); d <= bestD {
+			best, bestD, found = o, d, true
+		}
+	}
+	return best, bestD, found
+}
+
+// stopFix is what the corrected export changes in one stops.txt row.
+type stopFix struct {
+	Name  string // "" keeps the feed's
+	LL    geo.LL
+	Moved bool
+}
+
+func stopFixes(names map[string]string, poles map[string]geo.LL) map[string]stopFix {
+	out := map[string]stopFix{}
+	for id, n := range names {
+		out[id] = stopFix{Name: n}
+	}
+	for id, ll := range poles {
+		f := out[id]
+		f.LL, f.Moved = ll, true
+		out[id] = f
 	}
 	return out
 }
