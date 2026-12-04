@@ -47,6 +47,11 @@ type Pattern struct {
 	// map-match — the stop order is the only statement of which way
 	// round a fork the pattern actually goes.
 	StopSeq []string
+	// StopLL: where each StopSeq stop is, index for index (zero where the
+	// feed gives a stop no position). Stop ids cannot say that two
+	// patterns make the same calls — feeds number every platform, so the
+	// two directions of one line share none — but positions can.
+	StopLL []geo.LL
 	// TermA/TermB: the pattern's first/last STOP locations. Shapes (and
 	// the trim margin) overrun the terminal by tail trackage; these are
 	// where service actually ends — the terminal-cut pass cuts here.
@@ -411,7 +416,11 @@ func loadFiles(files map[string]opener, path string, coverFrac float64,
 				pts[i] = sp.ll
 			}
 			if e := shapeEnds[k.shape]; e != nil && e.ok {
-				pts = trimToStops(pts, stopLL[e.firstStop], stopLL[e.lastStop])
+				var via []geo.LL
+				for _, sid := range orderedStops(shapeOrder[k.shape]) {
+					via = append(via, stopLL[sid])
+				}
+				pts = trimToStops(pts, stopLL[e.firstStop], stopLL[e.lastStop], via)
 				var sll []geo.LL
 				for sid := range shapeStops[k.shape] {
 					if ll, ok := stopLL[sid]; ok {
@@ -436,6 +445,10 @@ func loadFiles(files map[string]opener, path string, coverFrac float64,
 		pat := Pattern{
 			Route: r, ShapeID: k.shape, Trips: n, Shape: pts, StopIDs: sids,
 			StopSeq: orderedStops(shapeOrder[k.shape]),
+		}
+		pat.StopLL = make([]geo.LL, len(pat.StopSeq))
+		for i, sid := range pat.StopSeq {
+			pat.StopLL[i] = stopLL[sid]
 		}
 		if e := shapeEnds[k.shape]; e != nil && e.ok {
 			pat.TermA, pat.TermB = stopLL[e.firstStop], stopLL[e.lastStop]
@@ -517,7 +530,14 @@ func seqHash(order []string) string {
 // the last stop — relay loops, yard leads — never draws (it is not
 // service), and on a loop shape the earliest-arrival rule cuts exactly
 // the return half.
-func trimToStops(pts []geo.LL, first, last geo.LL) []geo.LL {
+//
+// "Earliest" for the last terminal means earliest AFTER the calls before
+// it. via is every stop in riding order; a shape that passes its own
+// terminus on the way out is not finished there. The Circle's
+// Hammersmith→Edgware Road pattern reaches Edgware Road nine stops in,
+// rides the whole circle and terminates there 28 stops later — cut at
+// the first pass it was 6 km of shape for 37 calls.
+func trimToStops(pts []geo.LL, first, last geo.LL, via []geo.LL) []geo.LL {
 	if len(pts) < 2 || (first == geo.LL{}) || (last == geo.LL{}) {
 		return pts
 	}
@@ -531,21 +551,40 @@ func trimToStops(pts []geo.LL, first, last geo.LL) []geo.LL {
 	for i := 1; i < len(pts); i++ {
 		arc[i] = arc[i-1] + math.Sqrt(d2(pts[i], pts[i-1]))
 	}
-	find := func(stop geo.LL) float64 {
+	// find: the first point at or past index from within snap of the
+	// stop, else the nearest one there
+	find := func(stop geo.LL, from int) int {
 		const snap2 = 45.0 * 45.0
-		best, bestArc := math.Inf(1), 0.0
-		for i, p := range pts {
-			d := d2(p, stop)
+		best, bestI := math.Inf(1), from
+		for i := from; i < len(pts); i++ {
+			d := d2(pts[i], stop)
 			if d <= snap2 {
-				return arc[i]
+				return i
 			}
 			if d < best {
-				best, bestArc = d, arc[i]
+				best, bestI = d, i
 			}
 		}
-		return bestArc
+		return bestI
 	}
-	a1, a2 := find(first), find(last)
+	i1 := find(first, 0)
+	// ride the calls in order: each is looked for only past the one
+	// before, and one the shape never comes near is skipped rather than
+	// trusted to its nearest point
+	from := 0
+	if len(via) > 2 {
+		const near2 = 150.0 * 150.0
+		from = i1
+		for _, st := range via[1 : len(via)-1] {
+			if (st == geo.LL{}) {
+				continue
+			}
+			if k := find(st, from); d2(pts[k], st) <= near2 {
+				from = k
+			}
+		}
+	}
+	a1, a2 := arc[i1], arc[find(last, from)]
 	if a2 < a1 {
 		a1, a2 = a2, a1
 	}

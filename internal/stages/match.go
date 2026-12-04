@@ -220,7 +220,8 @@ func Match(patterns []gtfs.Pattern, ways []bundle.Track, frame geo.Frame) ([]Pat
 	m := &matcher{g: g, p: p,
 		usedBy:    map[int]map[string]bool{},
 		usedColor: map[int]map[string]bool{},
-		walks:     map[[2]int]walkRes{}}
+		walks:     map[[2]int]walkRes{},
+		fwdWalks:  map[[2]int]walkRes{}}
 
 	// Every shape is measured against the network before anything matches:
 	// a distrusted shape (see Distrust) may not serve as gap-bridging
@@ -231,7 +232,8 @@ func Match(patterns []gtfs.Pattern, ways []bundle.Track, frame geo.Frame) ([]Pat
 	for i := range patterns {
 		off[i] = m.offNetworkFrac(patterns[i], frame)
 	}
-	trusted := func(i int) bool { return off[i] <= p.Distrust }
+	detour := detourShapes(patterns, frame)
+	trusted := func(i int) bool { return off[i] <= p.Distrust && !detour[i] }
 
 	// canonical patterns first: heaviest service defines the shared paths
 	// that later patterns converge onto (owner's rule 1.1). Distrusted
@@ -282,6 +284,90 @@ func Match(patterns []gtfs.Pattern, ways []bundle.Track, frame geo.Frame) ([]Pat
 		out = append(out, path)
 	}
 	return out, nil
+}
+
+// detourRatio: how much longer than its twin a shape may be before it
+// stops being that route's geometry. Two patterns of one route making the
+// same calls between the same terminals ride the same line; a one-way
+// loop or a flyover costs a few percent, never half again.
+const detourRatio = 1.5
+
+// detourShapes flags shapes that are on the network but not on their own
+// line: a sibling of the same route makes the same calls, in either
+// direction, with a shape that passes every one of them, and this shape
+// is more than detourRatio times its length. offNetworkFrac cannot see
+// these — every vertex sits on real steel, just someone else's. TfL's
+// Waterloo→Bank shape runs the Northern line down to Kennington and back
+// up through London Bridge, 5.8 km for a 2.3 km shuttle, and drew a
+// Waterloo & City ribbon beside the Northern line the whole way; its
+// Bank→Waterloo twin is faithful.
+//
+// Calls are compared by position, not id: feeds number each platform, so
+// the two directions of one line share no stop ids at all. And the
+// shorter twin must reach its own stops before it may accuse the longer
+// one — the Circle's Hammersmith→Edgware Road shape arrives here with its
+// loop excised, 6 km for 37 calls, and it is the 27 km twin that is
+// telling the truth. Flagged shapes are distrusted exactly like
+// off-network ones: matched last, guided by the sibling's laid path,
+// never used as gap-bridging truth.
+func detourShapes(patterns []gtfs.Pattern, frame geo.Frame) []bool {
+	const stopTol = 300.0 // as guideFor: platforms of one station
+	type sib struct {
+		i      int
+		stops  []geo.Pt
+		length float64
+		honest bool // the shape passes every call
+	}
+	byRoute := map[string][]sib{}
+	for i, pat := range patterns {
+		if len(pat.Shape) < 2 || len(pat.StopLL) < 2 {
+			continue
+		}
+		pts := make([]geo.Pt, len(pat.Shape))
+		for j, ll := range pat.Shape {
+			pts[j] = frame.ToXY(ll)
+		}
+		line := geo.NewLine(pts)
+		x := sib{i: i, length: line.Len(), honest: true}
+		located := true
+		for _, ll := range pat.StopLL {
+			if ll == (geo.LL{}) {
+				located = false
+				break
+			}
+			q := frame.ToXY(ll)
+			x.stops = append(x.stops, q)
+			if _, d := line.ProjectArc(q); d > stopTol {
+				x.honest = false
+			}
+		}
+		if located {
+			byRoute[pat.Route.ID] = append(byRoute[pat.Route.ID], x)
+		}
+	}
+	sameCalls := func(a, b []geo.Pt) bool {
+		if len(a) != len(b) {
+			return false
+		}
+		fwd, rev := true, true
+		for k := range a {
+			fwd = fwd && a[k].Sub(b[k]).Norm() < stopTol
+			rev = rev && a[k].Sub(b[len(b)-1-k]).Norm() < stopTol
+		}
+		return fwd || rev
+	}
+	out := make([]bool, len(patterns))
+	for _, sibs := range byRoute {
+		for _, x := range sibs {
+			for _, y := range sibs {
+				if y.honest && x.length > detourRatio*y.length && sameCalls(x.stops, y.stops) {
+					out[x.i] = true
+					break
+				}
+			}
+		}
+	}
+	return out
 }
 
 // offNetworkFrac: the arc-weighted fraction of a pattern's shape VERTICES
@@ -395,7 +481,8 @@ type matcher struct {
 	usedBy    map[int]map[string]bool // piece → route ids that ride it
 	usedColor map[int]map[string]bool // piece → colors that ride it
 	walks     map[[2]int]walkRes
-	ws        walkScratch // walk() is serial (Viterbi + assemble): safe to reuse
+	fwdWalks  map[[2]int]walkRes // reversal-free walks, where they differ
+	ws        walkScratch        // walk() is serial (Viterbi + assemble): safe to reuse
 }
 
 // walkScratch replaces walk()'s per-call map and slice allocations with
@@ -409,21 +496,25 @@ type walkScratch struct {
 }
 
 type wlabel struct {
-	edge    int
-	prevIdx int
-	cost    float64
-	walkLen float64
+	edge     int
+	prevIdx  int
+	cost     float64
+	walkLen  float64
+	reverses bool
 }
 
 type walkRes struct {
-	cost float64
-	via  []int // intermediate directed edges, exclusive of both ends
-	ok   bool
+	cost     float64
+	via      []int // intermediate directed edges, exclusive of both ends
+	ok       bool
+	viaLen   float64 // total length of via
+	reverses bool    // crosses a switch tip onto or off yard steel
 }
 
 type candidate struct {
 	edge int     // directed edge id
 	emit float64 // emission cost at this sample
+	arc  float64 // where the sample projects, along the directed edge
 }
 
 // emitSample computes one sample's candidate list and gap emission — the
@@ -552,7 +643,11 @@ func (m *matcher) emitSample(pat gtfs.Pattern, q geo.Pt, i int, shape *geo.Line,
 			// (w=0.05) made riding a freight line nearly free while the true
 			// corridor 300 m away still paid distance — the Met triangled
 			// over the Dudden Hill loop wherever its shape had a hole.
-			cands[i] = append(cands[i], candidate{e, w*(c.d+m.p.WHead*(1-dd)) + pen - bonus})
+			arc := c.arc
+			if dir == 1 {
+				arc = m.g.pieces[c.piece].Len() - c.arc
+			}
+			cands[i] = append(cands[i], candidate{e, w*(c.d+m.p.WHead*(1-dd)) + pen - bonus, arc})
 		}
 	}
 	gapEmit[i] = barredGap
@@ -669,12 +764,47 @@ func (m *matcher) matchOne(pat gtfs.Pattern, frame geo.Frame, guide []geo.Pt) (P
 	// Viterbi
 	type cell struct {
 		cost float64
-		prev int // state at the previous sample
+		prev int     // state at the previous sample
+		arc  float64 // where this sample sits along the state's edge
 	}
 	dp := make([]map[int]cell, n)
-	dp[0] = map[int]cell{gapState: {gapEmit[0], gapState}}
+	dp[0] = map[int]cell{gapState: {gapEmit[0], gapState, 0}}
 	for _, c := range cands[0] {
-		dp[0][c.edge] = cell{c.emit, gapState}
+		dp[0][c.edge] = cell{c.emit, gapState, c.arc}
+	}
+	// reach[i]: the most track one step into sample i may ride — the walk
+	// budget, the shape's own advance, and for a sample on a sparse chord
+	// the chord it could sit anywhere along (see unsupported).
+	reach := make([]float64, n)
+	for i := 1; i < n; i++ {
+		reach[i] = m.p.MaxWalk + shape.Len()/float64(n-1)
+		for _, j := range [2]int{i - 1, i} {
+			if _, spread, seg := sampleConf(shapeArc(j)); spread > 0 {
+				reach[i] += seg
+			}
+		}
+	}
+	// turns[i]: the shape itself doubles back somewhere around the step
+	// into sample i — the only place a walk may change ends at its
+	// ordinary price (see step). A window, not the one step: the
+	// DP commits the reversal where the pieces meet, a sample or two
+	// either side of where the shape's own cusp happens to fall.
+	const turnWin = 3
+	tans := make([]geo.Pt, n)
+	for i := range tans {
+		tans[i] = shape.TangentAtArc(shapeArc(i), 15)
+	}
+	turns := make([]bool, n)
+	for i := 1; i < n; i++ {
+	scan:
+		for a := intMax(0, i-1-turnWin); a < i; a++ {
+			for b := i; b <= intMin(n-1, i+turnWin); b++ {
+				if tans[a].Dot(tans[b]) < -0.5 {
+					turns[i] = true
+					break scan
+				}
+			}
+		}
 	}
 	for i := 1; i < n; i++ {
 		dp[i] = map[int]cell{}
@@ -683,10 +813,11 @@ func (m *matcher) matchOne(pat gtfs.Pattern, frame geo.Frame, guide []geo.Pt) (P
 		type pv struct {
 			state int
 			cost  float64
+			arc   float64
 		}
 		var prevs []pv
 		for s, c := range dp[i-1] {
-			prevs = append(prevs, pv{s, c.cost})
+			prevs = append(prevs, pv{s, c.cost, c.arc})
 		}
 		// state id breaks exact-cost ties: the old map-iteration order fed
 		// an unstable sort, which is run-to-run random exactly when a tie
@@ -698,27 +829,30 @@ func (m *matcher) matchOne(pat gtfs.Pattern, frame geo.Frame, guide []geo.Pt) (P
 			return prevs[a].state < prevs[b].state
 		})
 
-		relax := func(state int, emit float64) {
+		relax := func(state int, emit, arc float64) {
 			best := math.Inf(1)
 			bestPrev := gapState
 			for _, u := range prevs {
 				if u.cost >= best {
 					break
 				}
-				t := m.trans(u.state, state)
+				t := m.trans(u.state, state, turns[i])
+				if m.unsupported(u.state, u.arc, state, arc, turns[i]) > reach[i] {
+					continue
+				}
 				if u.cost+t < best {
 					best = u.cost + t
 					bestPrev = u.state
 				}
 			}
 			if !math.IsInf(best, 1) {
-				dp[i][state] = cell{best + emit, bestPrev}
+				dp[i][state] = cell{best + emit, bestPrev, arc}
 			}
 		}
 		for _, c := range cands[i] {
-			relax(c.edge, c.emit)
+			relax(c.edge, c.emit, c.arc)
 		}
-		relax(gapState, gapEmit[i])
+		relax(gapState, gapEmit[i], 0)
 	}
 
 	// backtrack (smallest state id wins exact-cost ties — the map
@@ -734,11 +868,32 @@ func (m *matcher) matchOne(pat gtfs.Pattern, frame geo.Frame, guide []geo.Pt) (P
 	for i := n - 1; i > 0; i-- {
 		states[i-1] = dp[i][states[i]].prev
 	}
-	return m.assemble(pat, shape, states, shapeArc)
+	return m.assemble(pat, shape, states, turns, shapeArc)
 }
 
+// unshapedReversePen: a walk that changes ends where the shape does not —
+// a step across the tip of a switch onto or off yard steel
+// (trackGraph.tipRev). A train makes that movement only by stopping and
+// changing ends, and where it really does (a stub terminal, a switchback)
+// the shape doubles back with it. Where the shape runs straight on, the
+// reversal is not something the train did but something the DP bought,
+// and the convergence bonus pays any one-off price given a long enough
+// shared run — so no calibrated price holds. With the long hook capped
+// (see unsupported), PATH's Hoboken–WTC still left the Grove St wye on
+// its outer leg and backed down a siding to reach the Newark line's
+// track. This is categorical, like barredGap, and sits below it: where
+// the steel offers no other way through, a reversal still beats bridging
+// usable track.
+//
+// A U-turn along one piece and a tip between two running tracks are NOT
+// reversals here. Both are short, neither leaves the corridor, and
+// barring them moved hooks rather than removed them (the F ran 430 m
+// down 6 Av and back).
+const unshapedReversePen = barredGap / 10
+
 // trans is the cost of moving between states across one sample step.
-func (m *matcher) trans(u, v int) float64 {
+// turns says whether the shape itself doubles back at this step.
+func (m *matcher) trans(u, v int, turns bool) float64 {
 	switch {
 	case u == v:
 		return 0
@@ -747,22 +902,67 @@ func (m *matcher) trans(u, v int) float64 {
 	case u == gapState || v == gapState:
 		return m.p.GapSwitch
 	}
-	k := [2]int{u, v}
-	w, ok := m.walks[k]
-	if !ok {
-		w = m.walk(u, v, m.p.MaxWalk)
-		m.walks[k] = w
-	}
+	w, pen := m.step(u, v, turns)
 	if !w.ok {
 		return math.Inf(1)
 	}
-	return w.cost
+	return w.cost + pen
+}
+
+// unsupported is the track one transition rides with no shape under it:
+// the rest of u past where the previous sample sat, the walk between, and
+// v up to where this sample sits. The walk budget (MaxWalk) caps only the
+// intermediate pieces, and states are whole pieces — so a step between two
+// long pieces could ride out along one and back along the other for far
+// more track than the shape advanced, and the convergence bonus pays for
+// it: PATH's Hoboken–WTC left the Grove St wye on its west leg, rode 280 m
+// out to the Grove St switch and 280 m back along the main, on one sample
+// step. No train covers half a kilometre while its shape covers one step;
+// the transition is not expensive, it is unrepresentable.
+func (m *matcher) unsupported(u int, uArc float64, v int, vArc float64, turns bool) float64 {
+	if u == v || u == gapState || v == gapState {
+		return 0
+	}
+	w, _ := m.step(u, v, turns)
+	if !w.ok {
+		return 0
+	}
+	return m.g.edges[u].Line.Len() - uArc + w.viaLen + vArc
+}
+
+// step is the walk a transition rides, plus what it costs beyond the
+// walk's own price. Where the shape turns back, the cheapest walk rides
+// as it is. Elsewhere a walk that reverses yields to the cheapest one
+// that does not, and rides — at unshapedReversePen — only when no such
+// walk exists. Viterbi prices the transition and assemble splices it
+// through this one function, so the two cannot disagree about the steel.
+func (m *matcher) step(u, v int, turns bool) (walkRes, float64) {
+	k := [2]int{u, v}
+	w, ok := m.walks[k]
+	if !ok {
+		w = m.walk(u, v, m.p.MaxWalk, true)
+		m.walks[k] = w
+	}
+	if turns || !w.ok || !w.reverses {
+		return w, 0
+	}
+	f, ok := m.fwdWalks[k]
+	if !ok {
+		f = m.walk(u, v, m.p.MaxWalk, false)
+		m.fwdWalks[k] = f
+	}
+	if f.ok {
+		return f, 0
+	}
+	return w, unshapedReversePen
 }
 
 // walk finds the cheapest connected walk from directed edge u to directed
 // edge v: Dijkstra over directed edges, intermediate lengths + turns
-// penalized, capped at maxWalk of intermediate arc.
-func (m *matcher) walk(u, v int, maxWalk float64) walkRes {
+// penalized, capped at maxWalk of intermediate arc. With reverse false the
+// walk never steps across the tip of a switch onto or off yard steel
+// (trackGraph.tipRev).
+func (m *matcher) walk(u, v int, maxWalk float64, reverse bool) walkRes {
 	g, p := m.g, m.p
 	// Pareto labels: a cheapest-cost path that busts the walk budget must
 	// not block a within-budget alternative — keep, per edge, the best cost
@@ -800,16 +1000,25 @@ func (m *matcher) walk(u, v int, maxWalk float64) walkRes {
 				via[i], via[j] = via[j], via[i]
 			}
 			ws.arena = arena
-			return walkRes{cost: lab.cost, via: via, ok: true}
+			viaLen := 0.0
+			for _, e := range via {
+				viaLen += g.edges[e].Line.Len()
+			}
+			return walkRes{cost: lab.cost, via: via, ok: true, viaLen: viaLen, reverses: lab.reverses}
 		}
 		if ws.stamp[lab.edge] == epoch &&
 			lab.cost > ws.cost[lab.edge] && lab.walkLen > ws.wlen[lab.edge] {
 			continue
 		}
 		for oi, nx := range g.nodes[g.edges[lab.edge].To].Out {
+			uturn := nx == g.rev(lab.edge)
+			reverses := g.tipRev[lab.edge][oi]
+			if reverses && !reverse {
+				continue
+			}
 			c := lab.cost + g.turn[lab.edge][oi]*p.WTurn
 			wl := lab.walkLen
-			if nx == g.rev(lab.edge) {
+			if uturn {
 				c += p.UTurnPen
 			}
 			if nx != v {
@@ -838,7 +1047,8 @@ func (m *matcher) walk(u, v int, maxWalk float64) walkRes {
 			} else {
 				ws.stamp[nx], ws.cost[nx], ws.wlen[nx] = epoch, c, wl
 			}
-			arena = append(arena, wlabel{edge: nx, prevIdx: cur.labelIdx, cost: c, walkLen: wl})
+			arena = append(arena, wlabel{edge: nx, prevIdx: cur.labelIdx, cost: c, walkLen: wl,
+				reverses: lab.reverses || reverses})
 			heap.Push(pq, walkItem{edge: nx, cost: c, walkLen: wl, labelIdx: len(arena) - 1})
 		}
 	}
@@ -870,7 +1080,7 @@ func (q *walkPQ) Pop() any {
 // assemble turns the per-sample state sequence into a continuous Path:
 // full-edge geometry along the walk, shape geometry across gaps.
 func (m *matcher) assemble(pat gtfs.Pattern, shape *geo.Line,
-	states []int, shapeArc func(int) float64) (Path, bool) {
+	states []int, turns []bool, shapeArc func(int) float64) (Path, bool) {
 
 	g := m.g
 	type event struct {
@@ -886,7 +1096,7 @@ func (m *matcher) assemble(pat gtfs.Pattern, shape *geo.Line,
 		}
 		if len(events) > 0 && s != gapState && events[len(events)-1].edge != gapState {
 			// splice the connecting walk's intermediate edges
-			w := m.walks[[2]int{events[len(events)-1].edge, s}]
+			w, _ := m.step(events[len(events)-1].edge, s, turns[i])
 			if want := os.Getenv("PORTOLAN_DBGM2"); want != "" &&
 				want == pat.Route.ID+":"+pat.ShapeID && len(w.via) > 0 {
 				wl := 0.0
@@ -953,7 +1163,7 @@ func (m *matcher) assemble(pat gtfs.Pattern, shape *geo.Line,
 				anchorDist := g.nodes[g.edges[events[i-1].edge].To].At.
 					Dist(g.nodes[g.edges[events[i+1].edge].From].At)
 				w := m.walk(events[i-1].edge, events[i+1].edge,
-					math.Max(m.p.MaxWalk, 4*math.Max(gapArc, anchorDist)+400))
+					math.Max(m.p.MaxWalk, 4*math.Max(gapArc, anchorDist)+400), true)
 				if !w.ok && dbgMatch {
 					a := g.nodes[g.edges[events[i-1].edge].To].At
 					b := g.nodes[g.edges[events[i+1].edge].From].At

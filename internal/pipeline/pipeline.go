@@ -101,7 +101,7 @@ func (d Dials) yardParams() yards.Params {
 	return yards.Params{
 		ParReach: d.YardParReach, ParNear: d.YardParNear, Hot: d.YardHot,
 		MinTagM: d.YardMinTagM, MinMassM: d.YardMinMassM, PeakUntag: d.YardPeakUntag,
-		PadM:    d.YardPadM,
+		PadM: d.YardPadM,
 	}
 }
 
@@ -212,6 +212,10 @@ type ChartOpts struct {
 	// the extract, not to ship the chord. The escape hatch exists for
 	// extracts known to be incomplete mid-migration.
 	AllowUnmatched bool
+	// MaxOffShape: fail the build when more than this percentage of
+	// matched arc rides off its own shape (stages.ShapeFidelity). 0 = no
+	// bar: only a feed whose shapes are traced on the track can hold one.
+	MaxOffShape float64
 	// Onestop: transitland onestop id per source GTFS zip, keyed by the
 	// zip's basename without ".zip" ("mta-subway" for data/gtfs/
 	// mta-subway.zip). Optional; feeds absent here simply contribute no
@@ -483,6 +487,16 @@ func ChartCtx(ctx context.Context, o ChartOpts, logf func(string, ...any)) error
 	}
 	logf("match: %d patterns → %d paths (%.1fs)",
 		len(rail), len(paths), time.Since(t0).Seconds())
+	fid := stages.ShapeFidelity(paths, frame)
+	logf("match: %.1f of %.0f pattern-km ride more than %.0f m off their own shape (%.2f%%), %.1f km bridged",
+		fid.Off/1000, fid.Total/1000, stages.OffShape, fid.Pct(), fid.Bridged/1000)
+	if len(fid.Worst) > 0 {
+		logf("match: furthest off shape: %s", strings.Join(fid.Worst, "; "))
+	}
+	if o.MaxOffShape > 0 && fid.Pct() > o.MaxOffShape {
+		return fmt.Errorf("MATCH: %.2f%% of matched arc is off its own shape, over the %.2f%% bar (--max-off-shape); worst: %s",
+			fid.Pct(), o.MaxOffShape, strings.Join(fid.Worst, "; "))
+	}
 	if err := writePaths(o.Out+".paths.geojson", paths, frame); err != nil {
 		return err
 	}
