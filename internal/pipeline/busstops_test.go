@@ -8,6 +8,7 @@ import (
 
 	"github.com/alexwohlbruck/portolan/internal/geo"
 	"github.com/alexwohlbruck/portolan/internal/gtfs"
+	"github.com/alexwohlbruck/portolan/internal/mode"
 )
 
 func TestNumbersAbbreviateOnlyTheirOwnOrdinal(t *testing.T) {
@@ -344,17 +345,17 @@ func TestStopSideIsReadOffTheShape(t *testing.T) {
 	stops := map[string]gtfs.Stop{"s": {LL: kerbFrame.ToLL(geo.Pt{X: 7, Y: 100})}}
 	north := busPattern(geo.Pt{Y: 0}, geo.Pt{Y: 300})
 	south := busPattern(geo.Pt{Y: 300}, geo.Pt{Y: 0})
-	if got := stopSides([]gtfs.Pattern{north}, stops, kerbFrame)["s"].Right; math.Abs(got-7) > 0.1 {
+	if got := stopSides([]gtfs.Pattern{north}, mode.Bus, false, stops, kerbFrame)["s"].Right; math.Abs(got-7) > 0.1 {
 		t.Errorf("northbound: %.1f m right, want 7", got)
 	}
-	if got := stopSides([]gtfs.Pattern{south}, stops, kerbFrame)["s"].Right; math.Abs(got+7) > 0.1 {
+	if got := stopSides([]gtfs.Pattern{south}, mode.Bus, false, stops, kerbFrame)["s"].Right; math.Abs(got+7) > 0.1 {
 		t.Errorf("southbound: %.1f m right, want -7", got)
 	}
-	if s, ok := stopSides([]gtfs.Pattern{north, south}, stops, kerbFrame)["s"]; ok {
+	if s, ok := stopSides([]gtfs.Pattern{north, south}, mode.Bus, false, stops, kerbFrame)["s"]; ok {
 		t.Errorf("patterns pass both ways, yet the side read %v", s)
 	}
 	loop := busPattern(geo.Pt{Y: 0}, geo.Pt{Y: 300}, geo.Pt{X: 14, Y: 300}, geo.Pt{X: 14, Y: 0})
-	if s, ok := stopSides([]gtfs.Pattern{loop}, stops, kerbFrame)["s"]; ok {
+	if s, ok := stopSides([]gtfs.Pattern{loop}, mode.Bus, false, stops, kerbFrame)["s"]; ok {
 		t.Errorf("the shape doubles back past the stop, yet the side read %v", s)
 	}
 }
