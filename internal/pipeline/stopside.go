@@ -34,15 +34,16 @@ func (s stopSide) offset(p geo.Pt) (along, right float64) {
 	return s.Dir.Dot(v), -s.Dir.Cross(v)
 }
 
-// stopSides reads each bus stop's side of the street off the shapes of the
-// patterns that call there. A stop gets no verdict when it has no shape
+// stopSides reads each stop's side of the street off the shapes of the
+// patterns of one class that call there. A stop gets no verdict when it has no shape
 // within reach, when its patterns pass in different directions, or when
-// one shape doubles back past it.
-func stopSides(pats []gtfs.Pattern, stops map[string]gtfs.Stop, frame geo.Frame) map[string]stopSide {
+// one shape doubles back past it. bothWays keeps those last two: the side
+// then means nothing, but the path the stop is on still does.
+func stopSides(pats []gtfs.Pattern, class mode.Class, bothWays bool, stops map[string]gtfs.Stop, frame geo.Frame) map[string]stopSide {
 	seen := map[string][]stopSide{}
 	bad := map[string]bool{}
 	for _, p := range pats {
-		if mode.Of(p.Route.Type) != mode.Bus || len(p.Shape) < 2 {
+		if mode.Of(p.Route.Type) != class || len(p.Shape) < 2 {
 			continue
 		}
 		pts := make([]geo.Pt, len(p.Shape))
@@ -65,7 +66,7 @@ func stopSides(pats []gtfs.Pattern, stops map[string]gtfs.Stop, frame geo.Frame)
 			from = seg
 			s := arc[seg] + pts[seg].Dist(foot)
 			dir := line.TangentAtArc(s, sideTangentM)
-			if doublesBack(pts, arc, q, seg, dir) {
+			if !bothWays && doublesBack(pts, arc, q, seg, dir) {
 				bad[id] = true
 				continue
 			}
@@ -76,7 +77,7 @@ func stopSides(pats []gtfs.Pattern, stops map[string]gtfs.Stop, frame geo.Frame)
 	}
 	out := map[string]stopSide{}
 	for id, ss := range seen {
-		if bad[id] || !sameWay(ss) {
+		if bad[id] || !sameWay(ss, bothWays) {
 			continue
 		}
 		sort.Slice(ss, func(i, j int) bool { return ss[i].Right < ss[j].Right })
@@ -122,9 +123,13 @@ func doublesBack(pts []geo.Pt, arc []float64, q geo.Pt, seg int, dir geo.Pt) boo
 	return false
 }
 
-func sameWay(ss []stopSide) bool {
+func sameWay(ss []stopSide, orBack bool) bool {
 	for _, s := range ss[1:] {
-		if s.Dir.Dot(ss[0].Dir) < 0.5 {
+		along := s.Dir.Dot(ss[0].Dir)
+		if orBack {
+			along = math.Abs(along)
+		}
+		if along < 0.5 {
 			return false
 		}
 	}

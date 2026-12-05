@@ -401,8 +401,32 @@ Whether the stop moves there:
   where the feed has them, the feed is taken to misplace stops and its
   other coded, name-agreeing poles are believed as well.
 
-Rail platforms stay where the feed put them: a station merges many
-platforms, and its OSM node is one point.
+Tram stops are placed by `platformPositions`, on a different footing. A
+platform is a structure traced from imagery, so a stop 40 m from the
+nearest one is misfiled, where a bus stop 40 m from a pole may only be
+newer than the pole. The stops extract carries each platform way's
+outline as a nameless point with a `footprint`, nameless so it never
+enters the name match. A tram stop moves when it is more than 10 m from
+every outline (bus bays and subway platforms count as being on one), and
+exactly one tram platform within 45 m lies within 15 m of the stop's own
+path, or one is at least twice as near as the next. It lands 10 m inside
+that platform's nearest end, not at its centre: the feed's end of the
+platform is the better guess at which entrance it meant.
+
+On four cities' tram and light rail stops:
+
+| | stops | already on a platform | moved |
+|---|---|---|---|
+| TriMet | 234 | 228 | 0 |
+| RTD | 95 | 84 | 2 |
+| Charlotte | 50 | 33 | 7 |
+| SEPTA | 559 | 136 | 8 |
+
+All 17 moves were checked against satellite imagery; none lands off a
+visible platform. SEPTA's low share on a platform is street trolley stops
+at the kerb, which have no platform and do not move. Metro and regional
+rail stops stay where the feed put them: unmeasured, and a station there
+is entrances and mezzanines more than a point.
 
 These rules are measured, not assumed. Scored against 75 minutes of
 GTFS-realtime vehicle positions (New York, Denver, Philadelphia), over

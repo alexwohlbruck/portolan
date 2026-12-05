@@ -565,9 +565,10 @@ func ChartCtx(ctx context.Context, o ChartOpts, logf func(string, ...any)) error
 	// ids, terminals). Dropping the references here releases every input
 	// shape — the largest retained input on a metro build — for the rest
 	// of it.
-	var busSides map[string]stopSide
+	var busSides, tramSides map[string]stopSide
 	if o.Stops != "" {
-		busSides = stopSides(feed.Patterns, feed.Stops, frame)
+		busSides = stopSides(feed.Patterns, mode.Bus, false, feed.Stops, frame)
+		tramSides = stopSides(feed.Patterns, mode.Tram, true, feed.Stops, frame)
 	}
 	for i := range paths {
 		paths[i].Pattern.Shape = nil
@@ -646,7 +647,7 @@ func ChartCtx(ctx context.Context, o ChartOpts, logf func(string, ...any)) error
 	return layout(layoutIn{
 		ctx: ctx, o: o, d: d, frame: frame, t0: t0,
 		net: net, feed: feed, rail: railPaths, bus: busPaths,
-		pats: rail, acts: patActs, tracks: matchTracks, busSides: busSides,
+		pats: rail, acts: patActs, tracks: matchTracks, busSides: busSides, tramSides: tramSides,
 	}, logf)
 }
 
@@ -679,6 +680,9 @@ type layoutIn struct {
 	// busSides: which side of the street each bus stop is on, read off
 	// the source shapes before they were released.
 	busSides map[string]stopSide
+	// tramSides: the same for tram stops, to find the platform on their
+	// own track.
+	tramSides map[string]stopSide
 }
 
 // layout: ORDER → FAIR → terminal cuts → stations → caterpillars → emit.
@@ -784,6 +788,20 @@ func layout(in layoutIn, logf func(string, ...any)) error {
 					in.busSides, frame, loadPeerStops(o.PeerGTFS, o.BBox, logf))
 				logf("osm stops: %d/%d bus stops matched, %d renamed, %d placed on their pole",
 					len(bm), len(busStops), br, len(poles))
+			}
+			plats, err := LoadOSMPlatforms(o.Stops)
+			if err != nil {
+				return err
+			}
+			onPlatform := platformPositions(feed.Stops, plats, in.tramSides, frame)
+			if len(onPlatform) > 0 {
+				if poles == nil {
+					poles = map[string]geo.LL{}
+				}
+				for id, ll := range onPlatform {
+					poles[id] = ll
+				}
+				logf("osm stops: %d tram stops moved onto their platform of %d mapped", len(onPlatform), len(plats))
 			}
 		}
 	}

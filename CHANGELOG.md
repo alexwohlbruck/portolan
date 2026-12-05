@@ -29,6 +29,21 @@ on their poles. Three such stops and none the other way show the feed
 misplaces stops, and its remaining coded poles are believed too, which is
 what moves Folsom & Goss.
 
+### Tram stops stand on their platforms
+
+A tram stop the feed files off its platform moves onto it in the
+corrected export. Charlotte's Gold Line files seven of its stops 11 to
+43 m up the street from the platforms riders board at. The stops extract
+now carries the outline of every platform mapped as a way, and a tram
+stop more than 10 m from any outline moves just inside the nearest end of
+the one platform along its own track within 45 m. Two platforms as near
+as each other, or none along the track, and it stays.
+
+Feeds are mostly right already: 228 of TriMet's 234 tram stops and 84 of
+RTD's 95 are on their platform, and neither moves more than two. Extracts
+fetched before this have no outlines and move nothing until refetched
+(`tools/feed.sh stops <feed>`).
+
 ## 0.6.4
 
 ### Bus stops take OSM names without a street layer

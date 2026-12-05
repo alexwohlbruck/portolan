@@ -303,7 +303,9 @@ stops() { # $1 = feed key
   # every element that can carry a station name: nodes for stop positions,
   # tram stops, bus stops and platforms, ways/relations for station
   # buildings and complexes.
-  # 'out center' gives ways and relations a representative point.
+  # 'out center' gives ways and relations a representative point. Rail
+  # platform ways come with their outline instead: a tram stop is on its
+  # platform or it is misfiled, and only the outline can say.
   query="[out:json][timeout:600];
 (
 node[\"railway\"~\"^(station|halt|tram_stop)\$\"]($s,$w,$n,$e);
@@ -318,7 +320,12 @@ node[\"public_transport\"=\"platform\"]($s,$w,$n,$e);
 node[\"amenity\"=\"ferry_terminal\"]($s,$w,$n,$e);
 way[\"amenity\"=\"ferry_terminal\"]($s,$w,$n,$e);
 );
-out center;"
+out center;
+(
+way[\"railway\"=\"platform\"]($s,$w,$n,$e);
+way[\"public_transport\"=\"platform\"]($s,$w,$n,$e);
+);
+out geom;"
 
   mkdir -p "$(dirname "$out")"
   tmp="$out.tmp"
