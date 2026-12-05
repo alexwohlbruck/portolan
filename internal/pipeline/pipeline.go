@@ -218,6 +218,10 @@ type ChartOpts struct {
 	// gtfs_ids entries. The chart CLI fills it from --onestop; sync
 	// (phase 3) fills it from the registry's onestop fields.
 	Onestop map[string]string
+	// PeerGTFS: comma list of neighbouring operators' feeds. Only their
+	// stops.txt is read, as a second opinion on where a shared stop
+	// stands (busstops.go); nothing of theirs is drawn or exported.
+	PeerGTFS string
 	// ExportGTFS: a directory to write ADJUSTED copies of the source
 	// feeds into — each input zip again, with shapes.txt geometry
 	// replaced by the matched track walk (export.go). Path-only like
@@ -561,6 +565,10 @@ func ChartCtx(ctx context.Context, o ChartOpts, logf func(string, ...any)) error
 	// ids, terminals). Dropping the references here releases every input
 	// shape — the largest retained input on a metro build — for the rest
 	// of it.
+	var busSides map[string]stopSide
+	if o.Stops != "" {
+		busSides = stopSides(feed.Patterns, feed.Stops, frame)
+	}
 	for i := range paths {
 		paths[i].Pattern.Shape = nil
 		paths[i].WayIDs = nil
@@ -638,7 +646,7 @@ func ChartCtx(ctx context.Context, o ChartOpts, logf func(string, ...any)) error
 	return layout(layoutIn{
 		ctx: ctx, o: o, d: d, frame: frame, t0: t0,
 		net: net, feed: feed, rail: railPaths, bus: busPaths,
-		pats: rail, acts: patActs, tracks: matchTracks,
+		pats: rail, acts: patActs, tracks: matchTracks, busSides: busSides,
 	}, logf)
 }
 
@@ -668,6 +676,9 @@ type layoutIn struct {
 	// tracks: the slice MATCH and SPLIT ran on, which path steps index
 	// into. Nil on a corridor graph: there are no OSM ways to attribute.
 	tracks []bundle.Track
+	// busSides: which side of the street each bus stop is on, read off
+	// the source shapes before they were released.
+	busSides map[string]stopSide
 }
 
 // layout: ORDER → FAIR → terminal cuts → stations → caterpillars → emit.
@@ -749,6 +760,7 @@ func layout(in layoutIn, logf func(string, ...any)) error {
 	// the name on the sign over the feed's bookkeeping. Entirely opt-in —
 	// a city with no stops extract loads nothing and matches nothing.
 	var busStops []Station
+	var poles map[string]geo.LL
 	if o.Stops != "" {
 		ostops, err := LoadOSMStops(o.Stops)
 		if err != nil {
@@ -768,7 +780,10 @@ func layout(in layoutIn, logf func(string, ...any)) error {
 			if len(busStops) > 0 {
 				bm := withSiblings(busStops, MatchOSMStops(busStops, ostops, frame))
 				br := ApplyOSMStopMatches(busStops, bm, style.Active().OSMStopNames)
-				logf("osm stops: %d/%d bus stops matched, %d renamed", len(bm), len(busStops), br)
+				poles = polePositions(busStops, ostops, func(id string) gtfs.Stop { return feed.Stops[id] },
+					in.busSides, frame, loadPeerStops(o.PeerGTFS, o.BBox, logf))
+				logf("osm stops: %d/%d bus stops matched, %d renamed, %d placed on their pole",
+					len(bm), len(busStops), br, len(poles))
 			}
 		}
 	}
@@ -794,15 +809,15 @@ func layout(in layoutIn, logf func(string, ...any)) error {
 		onestopByPrefix(o.GTFS, o.Onestop)); err != nil {
 		return err
 	}
-	// the corrected export says what the map says: every stop whose
-	// station took its OSM name carries that name in stops.txt, so the
-	// planner, departure boards and route lists name it alike
+	// the corrected export says what the map says: stops.txt carries each
+	// stop's OSM name, and each matched bus stop stands on its OSM pole, so
+	// the planner sends riders to the sign
 	if o.ExportGTFS != "" && o.GTFS != "" {
-		n, err := renameExportStops(o.ExportGTFS, o.GTFS, signNames(sts, busStops))
+		n, err := fixExportStops(o.ExportGTFS, o.GTFS, stopFixes(signNames(sts, busStops), poles))
 		if err != nil {
-			return fmt.Errorf("EXPORT stop names: %w", err)
+			return fmt.Errorf("EXPORT stops: %w", err)
 		}
-		logf("export: %d stop names taken from OSM", n)
+		logf("export: %d stops renamed or moved from OSM", n)
 	}
 	// the resolved style travels WITH the build: the viewer renders widths,
 	// opacities and floors from this manifest instead of duplicating the

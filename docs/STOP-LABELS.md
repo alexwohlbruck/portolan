@@ -363,12 +363,66 @@ renames of eleven cities are unchanged.
 
 The map labels were the only place an OSM name ever reached. The
 corrected GTFS export now carries it: once stations and bus stops are
-named, `renameExportStops` rewrites `stop_name` in each exported zip's
-stops.txt for every stop whose station took its OSM name. Barrelman
-imports those zips and rebuilds MOTIS from them, so trip itineraries,
-departure boards, route stop lists, Ask and offline timetables name a
-stop exactly as the map does. A station that kept its feed name changes
-nothing.
+named, `fixExportStops` rewrites each exported zip's stops.txt: `stop_name`
+for every stop whose station took its OSM name, and `stop_lat`/`stop_lon`
+for every bus stop placed on its OSM pole. Barrelman imports those zips
+and rebuilds MOTIS from them, so trip itineraries, departure boards,
+route stop lists, Ask and offline timetables name a stop exactly as the
+map does, and send riders to the pole rather than to where the feed
+filed it. A station that kept its feed name changes nothing.
+
+Which pole is a bus stop's (`polePositions`):
+
+- the pole whose `ref` is the stop's `stop_code`, within the 250 m match
+  radius. Past 45 m the names must also agree, because a pole left behind
+  when the agency moved a stop keeps the code and the old cross street
+  (RTD's 20522 is at Larimer & 21st; OSM's pole is still at 20th).
+- or the pole the name matcher paired, when its `ref` doesn't name another
+  stop and OSM maps at least as many poles of that name nearby as the
+  feed files stops. One pole for both directions of a corner can't say
+  which side either stop is on, so neither moves.
+
+Whether the stop moves there:
+
+- **The pole is on this direction's kerb.** `stopSides` reads each stop's
+  side of the street off the shapes of the patterns that call there, and
+  the pole must stand 3 to 25 m right of travel. A stop with no shape in
+  reach, with patterns passing both ways, or on a shape that doubles back
+  past it has no side and stays put.
+- **The pole is within 25 m along the street.** Farther, the feed is the
+  better guess: agencies move stops across an intersection and the old
+  pole stays mapped with its code.
+- **Unless a neighbour says otherwise.** `--peer-gtfs` lists other
+  operators' feeds, of which only `stops.txt` is read; `sync` passes
+  every registry feed whose window overlaps. A coded pole past 25 m is
+  taken when a peer files the same `stop_code` within 15 m of it, name
+  or no name. When
+  peers put three or more of a feed's far stops on their poles and none
+  where the feed has them, the feed is taken to misplace stops and its
+  other coded, name-agreeing poles are believed as well.
+
+Rail platforms stay where the feed put them: a station merges many
+platforms, and its OSM node is one point.
+
+These rules are measured, not assumed. Scored against 75 minutes of
+GTFS-realtime vehicle positions (New York, Denver, Philadelphia), over
+stops moved 10 m or more:
+
+| | stops scored | onto the wrong side | off the wrong side | closer to where buses stop | farther |
+|---|---|---|---|---|---|
+| every matched pole | 399 | 42 | 9 | 46 | 72 |
+| the rules above | 247 | 6 | 5 | 32 | 30 |
+
+Feeds' own stops are on the wrong side almost never: 39 of 33,061 with a
+shape in reach sit left of travel, and live buses call most of those
+correct (left-hand stops on one-way streets, centre platforms). So
+nothing moves a stop to the kerb on geometry alone. Where the feed and
+the pole differ by under 25 m neither is reliably better, and the pole
+is taken because it is what the rider sees mapped.
+
+What moves: RTD 2,653 of 7,313 bus stops (median 4 m), MTA Bus 1,251 of
+2,754, SEPTA 259 of 12,958, TriMet 1,995 of 5,710. Via's Boulder HOP
+moves 36 of 148, six of them past 25 m, including Folsom & Goss.
 
 **Transitland onestop ids are reachable but not wired.** `GET /stops?
 feed_onestop_id=…` returns `onestop_id` alongside the feed's own

@@ -295,7 +295,7 @@ type chartFlags struct {
 	out, format, band                     string
 	styleDir, city, stylePath, lineAgency string
 	scenario                              string
-	exportGTFS                            string
+	exportGTFS, peerGTFS                  string
 	onestop                               string
 	set                                   string
 	allowUnmatched                        bool
@@ -321,7 +321,7 @@ valid --corridors input.
 --gtfs may be omitted with --rail, which dumps the bundled track strands
 and stops: a quick check that an OSM extract is usable, with no map.`,
 	groups: []flagGroup{
-		{"inputs", []string{"gtfs", "rail", "corridors", "corridor-nodes", "streets", "stops"}},
+		{"inputs", []string{"gtfs", "rail", "corridors", "corridor-nodes", "streets", "stops", "peer-gtfs"}},
 		{"window and projection", []string{"bbox", "exclude-bbox", "anchor"}},
 		{"output", []string{"out", "format", "band", "export-gtfs", "onestop", "set", "allow-unmatched"}},
 		{"curation", []string{"style-dir", "feed", "style", "line-agencies"}},
@@ -354,6 +354,7 @@ and stops: a quick check that an OSM extract is usable, with no map.`,
 		fs.StringVar(&c.stylePath, "style", "", "one pre-merged curation document (overrides --style-dir)")
 		fs.StringVar(&c.lineAgency, "line-agencies", "", "comma list: regional agencies keeping per-line colours")
 		fs.StringVar(&c.scenario, "scenario", "", "build one service scenario (see `portolan scenarios`)")
+		fs.StringVar(&c.peerGTFS, "peer-gtfs", "", "neighbouring feeds' zips, comma-separated — a second opinion on where shared bus stops stand")
 		fs.StringVar(&c.exportGTFS, "export-gtfs", "", "directory: write the source feeds back out with matched shapes.txt")
 		fs.StringVar(&c.onestop, "onestop", "", "onestop id per source zip, by basename: key=f-…[,key=f-…] — stations carry gtfs_ids")
 		fs.StringVar(&c.set, "set", "", "tuning overrides: key=val[,key=val] over the defaults (keys as in the atlas tuning panel, e.g. join_tol=120)")
@@ -536,7 +537,7 @@ func runChart(c *chartFlags) {
 	die(pipeline.Chart(pipeline.ChartOpts{
 		GTFS: c.gtfs, Rail: c.rail, Streets: c.streets, Stops: c.stops, BBox: bbox, Exclude: exclude,
 		Corridors: c.corridors, CorridorNodes: c.corridorNodes, Anchor: anchorLL,
-		LineAgencies: las, Scenario: c.scenario, Style: sty, ExportGTFS: c.exportGTFS, Onestop: onestop, AllowUnmatched: c.allowUnmatched,
+		LineAgencies: las, Scenario: c.scenario, Style: sty, ExportGTFS: c.exportGTFS, PeerGTFS: c.peerGTFS, Onestop: onestop, AllowUnmatched: c.allowUnmatched,
 		Out: out, Format: c.format, Band: bandPtr, Dials: &d,
 	}, func(f string, a ...any) { fmt.Fprintf(os.Stderr, f+"\n", a...) }))
 }
