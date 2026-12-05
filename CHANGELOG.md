@@ -12,9 +12,22 @@ that more than it cares about the API.
 The corrected export renamed stops from OSM but kept the feed's
 coordinates, so a misplaced stop sent riders to the wrong corner: Via's
 Boulder HOP files Folsom & Goss 67 m up the block. A bus stop matched to
-an OSM pole now takes the pole's position too. A pole whose `ref` is the
-stop's code places it outright; a pole whose `ref` names another stop
-never does. Denver's RTD moves 3,619 of 7,313 bus stops, median 3 m.
+an OSM pole now takes the pole's position, when the pole stands on the
+right of the buses that call there and within 25 m along the street.
+
+Both limits are measured. Taking every matched pole put 42 stops on the
+wrong side of the street for 9 it fixed, checked against live bus
+positions in New York, Denver and Philadelphia: a name finds the other
+direction's pole as readily as this one's. And an agency that moves a
+stop across an intersection leaves the old pole mapped, so past 25 m the
+feed is right more often than the pole.
+
+A coded pole farther along is still taken when a neighbouring feed files
+the same stop code on it. `sync` passes each build its overlapping
+neighbours as `--peer-gtfs`, and RTD's copy of four HOP stops puts them
+on their poles. Three such stops and none the other way show the feed
+misplaces stops, and its remaining coded poles are believed too, which is
+what moves Folsom & Goss.
 
 ## 0.6.4
 

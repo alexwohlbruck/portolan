@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"bytes"
+	"math"
 	"strings"
 	"testing"
 
@@ -162,80 +163,199 @@ func TestFixStopRowsRewritesOnlyMatchedStops(t *testing.T) {
 	}
 }
 
-// Boulder's HOP feed files Folsom & Goss 67 m up the block from its pole.
-func TestMatchedBusStopMovesOntoItsPole(t *testing.T) {
-	sts := []Station{testStation("Folsom Street and Goss Street", 40.017121, -105.263244, "bus")}
-	sts[0].StopIDs = []string{"161608"}
-	stops := []OSMStop{osmTestStop("node/4719873867", "Folsom St & Goss St", 40.0165176, -105.2632043, false, "bus")}
-	// the city's vocabulary, so "and" and "Street" weigh what they do in Boulder
+var kerbFrame = geo.NewFrame(geo.LL{Lat: 40, Lon: -105.26})
+
+// kerb places test stops and poles in metres against a bus path running
+// north up x = 0, so x > 0 is the right-hand kerb.
+func kerbStop(id, name, code string, x, y float64) (Station, gtfs.Stop) {
+	ll := kerbFrame.ToLL(geo.Pt{X: x, Y: y})
+	s := testStation(name, ll.Lat, ll.Lon, "bus")
+	s.StopIDs = []string{id}
+	return s, gtfs.Stop{Name: name, Code: code, LL: ll}
+}
+
+func kerbPole(id, name, ref string, x, y float64) OSMStop {
+	ll := kerbFrame.ToLL(geo.Pt{X: x, Y: y})
+	o := osmTestStop(id, name, ll.Lat, ll.Lon, false, "bus")
+	o.Ref = ref
+	return o
+}
+
+// kerbTown is a feed on that street, with enough other corners that
+// "and" and "Street" weigh what they do in a real city.
+type kerbTown struct {
+	sts   []Station
+	feed  map[string]gtfs.Stop
+	poles []OSMStop
+}
+
+func newKerbTown() *kerbTown {
+	t := &kerbTown{feed: map[string]gtfs.Stop{}}
 	for i, n := range []string{"Pearl", "Walnut", "Spruce", "Pine", "Mapleton"} {
-		lat := 40.03 + float64(i)*0.01
-		sts = append(sts, testStation(n+" Street and 28th Street", lat, -105.25, "bus"))
-		sts[len(sts)-1].StopIDs = []string{n}
-		stops = append(stops, osmTestStop("node/"+n, n+" St & 28th St", lat, -105.25, false, "bus"))
+		y := 5000 + float64(i)*1000
+		t.stop(n, n+" Street and 28th Street", "", 7, y)
+		t.poles = append(t.poles, kerbPole("node/"+n, n+" St & 28th St", "", 7, y))
 	}
-	frame := geo.NewFrame(geo.LL{Lat: 40.0, Lon: -105.2})
-	ApplyOSMStopMatches(sts, withSiblings(sts, MatchOSMStops(sts, stops, frame)), true)
-	got, ok := polePositions(sts, stops, feedStopsOf(sts))[sts[0].StopIDs[0]]
-	if !ok || got != stops[0].LL {
-		t.Errorf("stop stayed at %v, want the pole at %v", sts[0].LL, stops[0].LL)
+	return t
+}
+
+func (t *kerbTown) stop(id, name, code string, x, y float64) {
+	s, f := kerbStop(id, name, code, x, y)
+	t.sts, t.feed[id] = append(t.sts, s), f
+}
+
+func (t *kerbTown) placed(peers peerStops) map[string]geo.LL {
+	ApplyOSMStopMatches(t.sts, withSiblings(t.sts, MatchOSMStops(t.sts, t.poles, kerbFrame)), true)
+	sides := map[string]stopSide{}
+	for _, s := range t.sts {
+		p := kerbFrame.ToXY(s.LL)
+		sides[s.StopIDs[0]] = stopSide{At: geo.Pt{Y: p.Y}, Dir: geo.Pt{Y: 1}, Right: p.X}
+	}
+	out := polePositions(t.sts, t.poles, func(id string) gtfs.Stop { return t.feed[id] }, sides, kerbFrame, peers)
+	for _, filler := range t.sts[:5] {
+		delete(out, filler.StopIDs[0])
+	}
+	return out
+}
+
+func TestStopMovesOntoItsPoleOnItsOwnKerb(t *testing.T) {
+	town := newKerbTown()
+	town.stop("a", "Folsom Street and Goss Street", "", 8, 0)
+	pole := kerbPole("node/1", "Folsom St & Goss St", "", 5, 12)
+	town.poles = append(town.poles, pole)
+	if got := town.placed(nil)["a"]; got != pole.LL {
+		t.Errorf("placed at %v, want the pole at %v", got, pole.LL)
+	}
+}
+
+// The pole a name finds is as often the other direction's.
+func TestPoleAcrossTheStreetIsNotTheStop(t *testing.T) {
+	for _, x := range []float64{-7, 0} {
+		town := newKerbTown()
+		town.stop("a", "Folsom Street and Goss Street", "", 8, 0)
+		town.poles = append(town.poles, kerbPole("node/1", "Folsom St & Goss St", "", x, 12))
+		if p := town.placed(nil); len(p) != 0 {
+			t.Errorf("pole %.0f m right of travel moved the stop: %v", x, p)
+		}
+	}
+}
+
+// Boulder's HOP feed files Folsom & Goss 67 m up the block from its pole,
+// and RTD moved stops across intersections that OSM still maps on the
+// old side. Geometry cannot tell the two apart; a neighbour's feed can.
+func TestFarPoleNeedsASecondOpinion(t *testing.T) {
+	build := func() (*kerbTown, OSMStop) {
+		town := newKerbTown()
+		town.stop("161608", "Folsom Street and Goss Street", "33076", 8, 67)
+		pole := kerbPole("node/4719873867", "Folsom St & Goss St", "33076", 5, 0)
+		town.poles = append(town.poles, pole)
+		return town, pole
+	}
+	town, pole := build()
+	if p := town.placed(nil); len(p) != 0 {
+		t.Errorf("moved 67 m on the pole's word alone: %v", p)
+	}
+	town, pole = build()
+	if got := town.placed(peerStops{"33076": {pole.LL}})["161608"]; got != pole.LL {
+		t.Errorf("placed at %v, want the pole a neighbour also files it at", got)
+	}
+}
+
+// Enough stops a neighbour places on the pole, and none it places where
+// the feed does, and the feed's other far poles are believed too.
+func TestNeighboursShowAFeedMisplacesItsStops(t *testing.T) {
+	build := func() (*kerbTown, peerStops) {
+		town, peers := newKerbTown(), peerStops{}
+		for i, n := range []string{"Arapahoe", "Canyon", "Iris"} {
+			y := float64(i+1) * 1000
+			code := "10" + n
+			town.stop(n, "Folsom Street and "+n+" Avenue", code, 8, y+60)
+			pole := kerbPole("node/"+n, "Folsom St & "+n+" Ave", code, 5, y)
+			town.poles = append(town.poles, pole)
+			peers[code] = []geo.LL{pole.LL}
+		}
+		town.stop("161608", "Folsom Street and Goss Street", "33076", 8, 67)
+		town.poles = append(town.poles, kerbPole("node/4719873867", "Folsom St & Goss St", "33076", 5, 0))
+		return town, peers
+	}
+	town, peers := build()
+	if p := town.placed(peers); len(p) != 4 {
+		t.Errorf("placed %d stops, want the three confirmed and Goss", len(p))
+	}
+	town, peers = build()
+	town.stop("x", "Folsom Street and Grove Street", "999", 8, 9060)
+	town.poles = append(town.poles, kerbPole("node/x", "Folsom St & Grove St", "999", 5, 9000))
+	peers["999"] = []geo.LL{town.feed["x"].LL}
+	if p := town.placed(peers); len(p) != 3 {
+		t.Errorf("placed %d stops, want only the three a neighbour confirms", len(p))
 	}
 }
 
 // Both directions of a corner, one mapped pole: either stop could be the
 // one across the street, so neither moves.
 func TestOnePoleCannotPlaceTwoDirections(t *testing.T) {
-	sts := []Station{
-		testStation("QUEENS BLVD/52 ST", 40.742253, -73.912725, "bus"),
-		testStation("QUEENS BLVD/52 ST", 40.742761, -73.912941, "bus"),
-	}
-	sts[0].StopIDs, sts[1].StopIDs = []string{"a"}, []string{"b"}
-	stops := []OSMStop{osmTestStop("node/9", "Queens Boulevard & 52nd Street", 40.742290, -73.912700, false, "bus")}
-	ApplyOSMStopMatches(sts, withSiblings(sts, MatchOSMStops(sts, stops, testFrame())), true)
-	if p := polePositions(sts, stops, feedStopsOf(sts)); len(p) != 0 {
+	town := newKerbTown()
+	town.stop("a", "Folsom Street and Goss Street", "", 8, 0)
+	town.stop("b", "Folsom Street and Goss Street", "", 8, 50)
+	town.poles = append(town.poles, kerbPole("node/9", "Folsom St & Goss St", "", 5, 4))
+	if p := town.placed(nil); len(p) != 0 {
 		t.Errorf("moved %v", p)
 	}
 }
 
-// feedStopsOf looks a test stop's feed record up by id, with no stop code.
-func feedStopsOf(sts []Station) func(string) gtfs.Stop {
-	return func(id string) gtfs.Stop {
-		for _, s := range sts {
-			if len(s.StopIDs) > 0 && s.StopIDs[0] == id {
-				return gtfs.Stop{Name: s.Name}
-			}
-		}
-		return gtfs.Stop{}
-	}
-}
-
 // The pole's code says which stop it is, past any name: Via's Folsom &
-// Colorado named-matched RTD's 13044 pole a block away.
+// Colorado name-matched RTD's 13044 pole a block away.
 func TestPoleRefDecidesWhichStopItIs(t *testing.T) {
-	s := testStation("Folsom & Colorado", 40.00885, -105.26405, "bus")
-	s.StopIDs, s.OSMID = []string{"161593"}, "node/13044"
-	other := osmTestStop("node/13044", "Folsom & Colorado", 40.00980, -105.26405, false, "bus")
-	other.Ref = "13044"
-	own := osmTestStop("node/33139", "Colorado Ave & Folsom St", 40.00870, -105.26420, false, "bus")
-	own.Ref = "33139"
-	stop := func(string) gtfs.Stop { return gtfs.Stop{Name: s.Name, Code: "33139"} }
-	if got := polePositions([]Station{s}, []OSMStop{other, own}, stop)["161593"]; got != own.LL {
-		t.Errorf("placed at %v, want its own pole %v", got, own.LL)
-	}
-	if p := polePositions([]Station{s}, []OSMStop{other}, stop); len(p) != 0 {
-		t.Errorf("moved onto another stop's pole: %v", p)
+	other := kerbPole("node/13044", "Folsom & Colorado", "13044", 6, 20)
+	own := kerbPole("node/33139", "Colorado Ave & Folsom St", "33139", 5, -15)
+	for _, c := range []struct {
+		poles []OSMStop
+		want  int
+	}{{[]OSMStop{other, own}, 1}, {[]OSMStop{other}, 0}} {
+		town := newKerbTown()
+		town.stop("161593", "Folsom & Colorado", "33139", 8, 0)
+		town.poles = append(town.poles, c.poles...)
+		p := town.placed(nil)
+		if len(p) != c.want || (c.want == 1 && p["161593"] != own.LL) {
+			t.Errorf("with %d poles placed %v, want its own pole or nothing", len(c.poles), p)
+		}
 	}
 }
 
 // RTD moved 20522 to 21st St; OSM's pole kept the code at 20th St.
 func TestStalePoleKeepsItsCodeButNotTheStop(t *testing.T) {
-	s := testStation("Larimer St & 21st St", 39.75468, -104.99000, "bus")
-	s.StopIDs = []string{"20522"}
-	pole := osmTestStop("node/7524723379", "Larimer Street & 20th Street", 39.75370, -104.99130, false, "bus")
-	pole.Ref = "20522"
-	stop := func(string) gtfs.Stop { return gtfs.Stop{Name: s.Name, Code: "20522"} }
-	if p := polePositions([]Station{s}, []OSMStop{pole}, stop); len(p) != 0 {
+	town := newKerbTown()
+	town.stop("20522", "Larimer St & 21st St", "20522", 8, 150)
+	town.poles = append(town.poles, kerbPole("node/7524723379", "Larimer Street & 20th Street", "20522", 5, 0))
+	if p := town.placed(nil); len(p) != 0 {
 		t.Errorf("moved to the old corner: %v", p)
+	}
+}
+
+func busPattern(shape ...geo.Pt) gtfs.Pattern {
+	p := gtfs.Pattern{Route: gtfs.Route{Type: 3}, StopSeq: []string{"s"}}
+	for _, pt := range shape {
+		p.Shape = append(p.Shape, kerbFrame.ToLL(pt))
+	}
+	return p
+}
+
+func TestStopSideIsReadOffTheShape(t *testing.T) {
+	stops := map[string]gtfs.Stop{"s": {LL: kerbFrame.ToLL(geo.Pt{X: 7, Y: 100})}}
+	north := busPattern(geo.Pt{Y: 0}, geo.Pt{Y: 300})
+	south := busPattern(geo.Pt{Y: 300}, geo.Pt{Y: 0})
+	if got := stopSides([]gtfs.Pattern{north}, stops, kerbFrame)["s"].Right; math.Abs(got-7) > 0.1 {
+		t.Errorf("northbound: %.1f m right, want 7", got)
+	}
+	if got := stopSides([]gtfs.Pattern{south}, stops, kerbFrame)["s"].Right; math.Abs(got+7) > 0.1 {
+		t.Errorf("southbound: %.1f m right, want -7", got)
+	}
+	if s, ok := stopSides([]gtfs.Pattern{north, south}, stops, kerbFrame)["s"]; ok {
+		t.Errorf("patterns pass both ways, yet the side read %v", s)
+	}
+	loop := busPattern(geo.Pt{Y: 0}, geo.Pt{Y: 300}, geo.Pt{X: 14, Y: 300}, geo.Pt{X: 14, Y: 0})
+	if s, ok := stopSides([]gtfs.Pattern{loop}, stops, kerbFrame)["s"]; ok {
+		t.Errorf("the shape doubles back past the stop, yet the side read %v", s)
 	}
 }
 

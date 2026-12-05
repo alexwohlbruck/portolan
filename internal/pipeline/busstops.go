@@ -88,16 +88,43 @@ func signNames(groups ...[]Station) map[string]string {
 	return out
 }
 
+const (
+	// curbMinM, curbMaxM: how far right of the bus's path a pole must
+	// stand to be on this direction's kerb. Nearer is the centreline or
+	// the far side; farther is another street.
+	curbMinM, curbMaxM = 3.0, 25.0
+	// poleMinM: a pole nearer than this is where the feed already has it.
+	poleMinM = 1.0
+	// poleAlongM: how far along the street a pole may move a stop on
+	// identity alone. Past it the feed is the better guess unless a
+	// neighbouring feed says otherwise: agencies move stops across an
+	// intersection and the old pole stays mapped.
+	poleAlongM = 25.0
+	// peerSameM: how close two feeds' copies of a stop are when they agree.
+	peerSameM = 15.0
+	// peerAuditMin: how many of a feed's stops its neighbours must place
+	// on the OSM pole, with none placed on the feed's own point, before
+	// its coded poles are believed at any distance.
+	peerAuditMin = 3
+)
+
 // polePositions places bus stops on their OSM poles, keyed by stop id as
-// loadFeeds prefixed it. A pole whose ref is the stop's code is that
-// stop, though past osmSureM its name must agree too: a pole left behind
-// when the agency moved the stop keeps the code and the old cross street.
-// A pole carrying a different code is another stop, however alike the
-// names. Otherwise a name match is
-// trusted only where OSM maps at least as many poles of the name around
-// that pole as the feed files stops: one pole for both directions of a
-// corner cannot say which side either stop is on.
-func polePositions(stops []Station, ostops []OSMStop, stopOf func(stopID string) gtfs.Stop) map[string]geo.LL {
+// loadFeeds prefixed it.
+//
+// Which pole: one whose ref is the stop's code, though past osmSureM its
+// name must agree too, or a neighbouring feed must file the code there. A pole carrying a different code is another stop,
+// however alike the names. Otherwise a name match counts only where OSM
+// maps at least as many poles of the name around that pole as the feed
+// files stops: one pole for both directions of a corner cannot say which
+// side either stop is on.
+//
+// Whether to move: the pole must stand on the right of the buses that
+// call there, and within poleAlongM along the street. A coded pole
+// farther along is taken when a neighbouring feed files the same code on
+// it, or when neighbours have shown this feed misplaces its stops.
+func polePositions(stops []Station, ostops []OSMStop, stopOf func(stopID string) gtfs.Stop,
+	sides map[string]stopSide, frame geo.Frame, peers peerStops) map[string]geo.LL {
+
 	ocorp := make([][]string, len(ostops))
 	for i := range ostops {
 		ocorp[i] = ostops[i].toks
@@ -140,27 +167,71 @@ func polePositions(stops []Station, ostops []OSMStop, stopOf func(stopID string)
 		}
 		return n
 	}
-	out := map[string]geo.LL{}
+
+	type candidate struct {
+		id, code string
+		feed, at geo.LL
+		far      bool // past poleAlongM: needs a second opinion
+		coded    bool // the pole carries the stop's code
+		named    bool // and its name
+	}
+	var cands []candidate
 	for i, s := range stops {
 		if len(s.StopIDs) != 1 {
 			continue
 		}
-		id := s.StopIDs[0]
-		code := stopOf(id).Code
-		if pole, d, ok := poleByRef(byRef[code], s.LL); ok {
-			if d <= osmSureM || agree(fcorp[i], pole) {
-				out[id] = pole.LL
+		c := candidate{id: s.StopIDs[0], feed: s.LL}
+		c.code = stopOf(c.id).Code
+		var pole OSMStop
+		if p, d, ok := poleByRef(byRef[c.code], s.LL); ok {
+			c.coded, c.named = true, agree(fcorp[i], p)
+			if d > osmSureM && !c.named && !peers.near(c.code, p.LL, peerSameM) {
+				continue
 			}
+			pole = p
+		} else {
+			p, ok := byID[s.OSMID]
+			if !ok || (p.Ref != "" && c.code != "" && p.Ref != c.code) {
+				continue
+			}
+			if near(filed[s.Name], p.LL) > near(poles[strings.Join(p.toks, " ")], p.LL) {
+				continue
+			}
+			pole = p
+		}
+		side, ok := sides[c.id]
+		if !ok {
 			continue
 		}
-		pole, ok := byID[s.OSMID]
-		if !ok || (pole.Ref != "" && code != "" && pole.Ref != code) {
+		along, right := side.offset(frame.ToXY(pole.LL))
+		if right <= curbMinM || right > curbMaxM {
 			continue
 		}
-		if near(filed[s.Name], pole.LL) > near(poles[strings.Join(pole.toks, " ")], pole.LL) {
+		c.at, c.far = pole.LL, math.Abs(along) >= poleAlongM
+		cands = append(cands, c)
+	}
+
+	forPole, forFeed := 0, 0
+	for _, c := range cands {
+		if !c.far || !c.coded {
 			continue
 		}
-		out[id] = pole.LL
+		if peers.near(c.code, c.at, peerSameM) {
+			forPole++
+		} else if peers.near(c.code, c.feed, peerSameM) {
+			forFeed++
+		}
+	}
+	misplaces := forPole >= peerAuditMin && forFeed == 0
+
+	out := map[string]geo.LL{}
+	for _, c := range cands {
+		if c.far && !(c.coded && (peers.near(c.code, c.at, peerSameM) || (misplaces && c.named))) {
+			continue
+		}
+		if metersBetween(c.feed, c.at) >= poleMinM {
+			out[c.id] = c.at
+		}
 	}
 	return out
 }
