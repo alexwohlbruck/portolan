@@ -7,6 +7,45 @@ that more than it cares about the API.
 
 ## Unreleased
 
+### Lines stay on their own track where the shape leaves it
+
+Geometry moves in this release, on rail, tram and ferry.
+
+A route's published shape and the mapped track disagree in a handful of
+recurring ways, and each one drew a line where no train runs. They are
+handled where they arise:
+
+- **Gaps are walked from the right end.** A bridge across a stretch the
+  matcher could not place is laid along real track from the piece already
+  ridden, and only as far as the shape goes. Santiago's Line 4 rode out a
+  siding and back at every gap; FGC's Llobregat trains crossed the Gornal
+  S-curve twice; Vienna's U2 reversed 1.3 km out of Schottentor.
+- **Shapes that are only station-to-station chords are walked between
+  stations.** Montreal's metro publishes straight lines; the line now
+  follows the tunnel.
+- **Terminals end where the shape ends.** Mexico City's Toluca train ran
+  8 km past its last stop at full service. Where trips disagree about a
+  shape's ends, the widest pair is the terminal (LA's E Line to Santa
+  Monica).
+- **A tram does not leave its rails.** A streetcar pattern that fails to
+  match while its route has patterns that pass is a diversion or a
+  replacement bus filed under the tram's route id (Toronto's 507 shuttle
+  along Lake Shore) and is not drawn. A trackless stretch over 400 m in a
+  pattern that does match is left open.
+- **A rare variant that fails does not fail the route.** A rail pattern
+  carrying under a tenth of its route's trips that fails the match gate,
+  while the rest pass, is a depot run or a one-off and is dropped with a
+  log line.
+- **Ferries ride lanes only as far as their shape does**, and are not
+  counted as bridged track.
+- **A mistyped route rides the track it has.** A route with no track of
+  its own class in the extract (Santiago's Metrotren, typed tram) takes
+  the class it does have, without the long-chord penalty.
+
+Every match now logs how much of the matched length rides more than 25 m
+off its own shape and how much is bridged. `chart --max-off-shape <pct>`
+turns that into a gate, for feeds whose shapes trace the track.
+
 ### Bus stops stand on their OSM poles
 
 The corrected export renamed stops from OSM but kept the feed's
