@@ -126,6 +126,10 @@ func edgeFamily(e *Edge) int {
 	return 0
 }
 
+// strandRoutes: the services riding each ridden strand, set by Split for
+// the refine rounds (serial per run, like the other stage facts).
+var strandRoutes map[*geo.Line]map[string]bool
+
 func dbgNet(tag string, net *Network) {
 	if os.Getenv("PORTOLAN_DBGNET") == "" {
 		return
@@ -272,7 +276,7 @@ func Split(paths []Path, tracks []bundle.Track) (*Network, error) {
 			if haveGapMask {
 				acts = map[string]gtfs.Mask168{rid: gapMask}
 			}
-			ue = append(ue, uedge{from, to, st.Gap, map[string]bool{rid: true}, acts, true, -1})
+			ue = append(ue, uedge{from, to, st.Gap, map[string]bool{rid: true}, acts, !st.OnTrack, -1})
 		}
 	}
 
@@ -517,6 +521,18 @@ func Split(paths []Path, tracks []bundle.Track) (*Network, error) {
 		strandLines[i] = st.Line
 	}
 	sgrid := geo.NewGrid(strandLines, 64)
+	// which services ride each strand: refinement lets another line's
+	// track vote only as part of this line's own track group
+	strandRoutes = make(map[*geo.Line]map[string]bool, len(strands))
+	for i, st := range strands {
+		rs := map[string]bool{}
+		for _, w := range st.Ways {
+			for rid := range wayRoutes[w] {
+				rs[rid] = true
+			}
+		}
+		strandRoutes[strandLines[i]] = rs
+	}
 	// tram-family masks for the street-running vote pools: the LOCAL track
 	// group a street edge votes must be street-running steel. The Blue
 	// Line's North Tryon run sits 10-15 m from a freight mainline for
@@ -1324,6 +1340,28 @@ func refineEdges(net *Network, strandLines []*geo.Line, sgrid *geo.Grid,
 						twinLines, tgrid, twinTram)
 				} else {
 					members = edgeMates(cl, strandLines, sgrid, p)
+					// A mate is steel beside the line, whoever rides it —
+					// that is what lets co-located services settle on one
+					// median and bundle (A/C beside G, the DeKalb yellows;
+					// dropping other routes' strands outright broke
+					// exactly that, twice). So other services' strands
+					// stay in, marked: Refine holds them to the full
+					// through-member bar, where the line's own steel may
+					// also qualify on a sustained run.
+					foreign := map[*geo.Line]bool{}
+					for _, m := range members {
+						own := false
+						for _, r := range e.Routes {
+							if strandRoutes[m][r] {
+								own = true
+								break
+							}
+						}
+						if !own {
+							foreign[m] = true
+						}
+					}
+					erp.Foreign = foreign
 				}
 				if len(members) == 0 {
 					break
@@ -1426,11 +1464,22 @@ func edgeTwins(cl *geo.Line, twinLines []*geo.Line, tgrid *geo.Grid, street bool
 	// directional twin keeps gauge to well under a metre, and looser
 	// bands let a throat or a neighbouring corridor in and kinked the
 	// median (NYC jaggedness 45 deg at a 2.5 m band).
+	//
+	// The band is judged over a SLIDING window of the run, not from the
+	// run's first sample. Anchored at the start, one bad opening poisoned
+	// the strand for good: a run begins wherever the twin first comes
+	// within reach, which is a station throat or — on the second round —
+	// the ramp where the centerline eases off the rail onto the pair's
+	// center, and from there on lo/hi could only widen. The BMT Broadway
+	// pair through lower Manhattan passed round one, was centered, and
+	// failed round two on its own ramp; the drawn line went back onto one
+	// rail, 5 m off the pair, from City Hall to Whitehall. Which runs got
+	// a clean start depended on where OSM happened to cut its ways.
 	const stabWide, stabRun, stabBand = 12.0, 600.0, 1.0
 	type stab struct {
-		n      int
-		lo, hi float64
+		d []float64 // gap at each sample of the current unbroken run
 	}
+	stabN := int(math.Ceil(stabRun / ds))
 	cur := map[int]*stab{}
 	stable := map[int]bool{}
 	for _, q := range samples {
@@ -1472,14 +1521,18 @@ func edgeTwins(cl *geo.Line, twinLines []*geo.Line, tgrid *geo.Grid, street bool
 					seen[si] = true
 					s := cur[si]
 					if s == nil {
-						s = &stab{lo: d, hi: d}
+						s = &stab{}
 						cur[si] = s
 					}
-					s.n++
-					s.lo = math.Min(s.lo, d)
-					s.hi = math.Max(s.hi, d)
-					if float64(s.n)*ds >= stabRun && s.hi-s.lo <= stabBand {
-						stable[si] = true
+					s.d = append(s.d, d)
+					if !stable[si] && len(s.d) >= stabN {
+						lo, hi := d, d
+						for _, v := range s.d[len(s.d)-stabN:] {
+							lo, hi = math.Min(lo, v), math.Max(hi, v)
+						}
+						if hi-lo <= stabBand {
+							stable[si] = true
+						}
 					}
 				}
 			})
@@ -1580,9 +1633,10 @@ func edgeMates(cl *geo.Line, strandLines []*geo.Line,
 	}
 	var out []*geo.Line
 	for si, b := range bests {
-		if b >= need {
-			out = append(out, strandLines[si])
+		if b < need {
+			continue
 		}
+		out = append(out, strandLines[si])
 	}
 	return out
 }

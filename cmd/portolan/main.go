@@ -299,6 +299,7 @@ type chartFlags struct {
 	onestop                               string
 	set                                   string
 	allowUnmatched                        bool
+	maxOffShape                           float64
 	cover                                 float64
 }
 
@@ -323,7 +324,7 @@ and stops: a quick check that an OSM extract is usable, with no map.`,
 	groups: []flagGroup{
 		{"inputs", []string{"gtfs", "rail", "corridors", "corridor-nodes", "streets", "stops", "peer-gtfs"}},
 		{"window and projection", []string{"bbox", "exclude-bbox", "anchor"}},
-		{"output", []string{"out", "format", "band", "export-gtfs", "onestop", "set", "allow-unmatched"}},
+		{"output", []string{"out", "format", "band", "export-gtfs", "onestop", "set", "allow-unmatched", "max-off-shape"}},
 		{"curation", []string{"style-dir", "feed", "style", "line-agencies"}},
 		{"service", []string{"scenario", "cover"}},
 	},
@@ -359,6 +360,7 @@ and stops: a quick check that an OSM extract is usable, with no map.`,
 		fs.StringVar(&c.onestop, "onestop", "", "onestop id per source zip, by basename: key=f-…[,key=f-…] — stations carry gtfs_ids")
 		fs.StringVar(&c.set, "set", "", "tuning overrides: key=val[,key=val] over the defaults (keys as in the atlas tuning panel, e.g. join_tol=120)")
 		fs.BoolVar(&c.allowUnmatched, "allow-unmatched", false, "ship rail patterns that failed to path-match (default: the build fails)")
+		fs.Float64Var(&c.maxOffShape, "max-off-shape", 0, "fail when more than this % of matched arc rides over 25 m off its own shape (0 = no bar; for feeds whose shapes trace the track)")
 		fs.Float64Var(&c.cover, "cover", 0.99, "pattern trip-coverage fraction")
 		return c
 	},
@@ -537,7 +539,7 @@ func runChart(c *chartFlags) {
 	die(pipeline.Chart(pipeline.ChartOpts{
 		GTFS: c.gtfs, Rail: c.rail, Streets: c.streets, Stops: c.stops, BBox: bbox, Exclude: exclude,
 		Corridors: c.corridors, CorridorNodes: c.corridorNodes, Anchor: anchorLL,
-		LineAgencies: las, Scenario: c.scenario, Style: sty, ExportGTFS: c.exportGTFS, PeerGTFS: c.peerGTFS, Onestop: onestop, AllowUnmatched: c.allowUnmatched,
+		LineAgencies: las, Scenario: c.scenario, Style: sty, ExportGTFS: c.exportGTFS, PeerGTFS: c.peerGTFS, Onestop: onestop, AllowUnmatched: c.allowUnmatched, MaxOffShape: c.maxOffShape,
 		Out: out, Format: c.format, Band: bandPtr, Dials: &d,
 	}, func(f string, a ...any) { fmt.Fprintf(os.Stderr, f+"\n", a...) }))
 }

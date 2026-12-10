@@ -15,5 +15,11 @@
     "U6": {
       "shape": "square"
     }
+  },
+  "modes": {
+    "tram": {
+      "width": 0.45,
+      "opacity": 0.6
+    }
   }
 }

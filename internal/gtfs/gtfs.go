@@ -47,6 +47,11 @@ type Pattern struct {
 	// map-match — the stop order is the only statement of which way
 	// round a fork the pattern actually goes.
 	StopSeq []string
+	// StopLL: where each StopSeq stop is, index for index (zero where the
+	// feed gives a stop no position). Stop ids cannot say that two
+	// patterns make the same calls — feeds number every platform, so the
+	// two directions of one line share none — but positions can.
+	StopLL []geo.LL
 	// TermA/TermB: the pattern's first/last STOP locations. Shapes (and
 	// the trim margin) overrun the terminal by tail trackage; these are
 	// where service actually ends — the terminal-cut pass cuts here.
@@ -303,6 +308,8 @@ func loadFiles(files map[string]opener, path string, coverFrac float64,
 		ok                  bool
 	}
 	shapeEnds := map[string]*ends{}
+	// tripEnds: the same, per trip — see widestEnds below
+	tripEnds := map[string]*ends{}
 	shapeStops := map[string]map[string]bool{}
 	// shapeOrder is the stop sequence BY stop_sequence number, which
 	// StopIDs (sorted) throws away. Keyed by seq rather than appended so
@@ -374,6 +381,18 @@ func loadFiles(files map[string]opener, path string, coverFrac float64,
 						e.lastSeq, e.lastStop = seq, sid
 					}
 					e.ok = true
+					te := tripEnds[v[0]]
+					if te == nil {
+						te = &ends{}
+						tripEnds[v[0]] = te
+					}
+					if !te.ok || seq < te.firstSeq {
+						te.firstSeq, te.firstStop = seq, sid
+					}
+					if !te.ok || seq > te.lastSeq {
+						te.lastSeq, te.lastStop = seq, sid
+					}
+					te.ok = true
 				})
 		}()
 	}
@@ -412,6 +431,45 @@ func loadFiles(files map[string]opener, path string, coverFrac float64,
 		s := shapes[id]
 		sort.Slice(s, func(i, j int) bool { return s[i].seq < s[j].seq })
 		shapes[id] = s
+	}
+	// A shape's terminals are NOT the stops with its lowest and highest
+	// stop_sequence. Sequence numbers are per trip, and short-turn trips
+	// ride the same shape_id as the full run: LA Metro's eastbound E Line
+	// shape carries 750 trips from Downtown Santa Monica and 29 that start
+	// three stops in at Expo/Bundy, every one of them numbered from 1 —
+	// whichever row was read first named the terminal, and the line was
+	// drawn without its last 4 km to the coast. Where the trips on a shape
+	// disagree about where it starts or ends, the ends that reach furthest
+	// along the shape are the shape's.
+	if hasShapes {
+		firsts, lasts := map[string]map[string]bool{}, map[string]map[string]bool{}
+		for tid, te := range tripEnds {
+			sh := tripShape[tid]
+			if firsts[sh] == nil {
+				firsts[sh], lasts[sh] = map[string]bool{}, map[string]bool{}
+			}
+			firsts[sh][te.firstStop] = true
+			lasts[sh][te.lastStop] = true
+		}
+		for sh, e := range shapeEnds {
+			if len(firsts[sh]) < 2 && len(lasts[sh]) < 2 {
+				continue
+			}
+			raw := shapes[sh]
+			if len(raw) < 2 {
+				continue
+			}
+			pts := make([]geo.LL, len(raw))
+			for i, sp := range raw {
+				pts[i] = sp.ll
+			}
+			if f, ok := widestEnd(pts, firsts[sh], stopLL, true); ok {
+				e.firstStop = f
+			}
+			if l, ok := widestEnd(pts, lasts[sh], stopLL, false); ok {
+				e.lastStop = l
+			}
+		}
 	}
 	// SHAPELESS: fold the per-trip sequences into patterns. Two trips
 	// with the same ordered stop list are the same pattern, exactly as
@@ -452,7 +510,11 @@ func loadFiles(files map[string]opener, path string, coverFrac float64,
 				pts[i] = sp.ll
 			}
 			if e := shapeEnds[k.shape]; e != nil && e.ok {
-				pts = trimToStops(pts, stopLL[e.firstStop], stopLL[e.lastStop])
+				var via []geo.LL
+				for _, sid := range orderedStops(shapeOrder[k.shape]) {
+					via = append(via, stopLL[sid])
+				}
+				pts = trimToStops(pts, stopLL[e.firstStop], stopLL[e.lastStop], via)
 				var sll []geo.LL
 				for sid := range shapeStops[k.shape] {
 					if ll, ok := stopLL[sid]; ok {
@@ -477,6 +539,10 @@ func loadFiles(files map[string]opener, path string, coverFrac float64,
 		pat := Pattern{
 			Route: r, ShapeID: k.shape, Trips: n, Shape: pts, StopIDs: sids,
 			StopSeq: orderedStops(shapeOrder[k.shape]),
+		}
+		pat.StopLL = make([]geo.LL, len(pat.StopSeq))
+		for i, sid := range pat.StopSeq {
+			pat.StopLL[i] = stopLL[sid]
 		}
 		if e := shapeEnds[k.shape]; e != nil && e.ok {
 			pat.TermA, pat.TermB = stopLL[e.firstStop], stopLL[e.lastStop]
@@ -514,6 +580,44 @@ func loadFiles(files map[string]opener, path string, coverFrac float64,
 		}
 	}
 	return feed, nil
+}
+
+// widestEnd picks, from the stops that some trip on a shape starts at
+// (first) or ends at, the one furthest out along the shape: the earliest
+// for a start, the latest for an end. A stop is placed at the shape point
+// nearest it; ties and equal positions fall to the smaller stop id, so
+// the choice does not depend on map order.
+func widestEnd(pts []geo.LL, cands map[string]bool, stopLL map[string]geo.LL, first bool) (string, bool) {
+	kx := 111320 * math.Cos(pts[0].Lat*math.Pi/180)
+	const ky = 111320.0
+	arc := make([]float64, len(pts))
+	for i := 1; i < len(pts); i++ {
+		dx, dy := (pts[i].Lon-pts[i-1].Lon)*kx, (pts[i].Lat-pts[i-1].Lat)*ky
+		arc[i] = arc[i-1] + math.Hypot(dx, dy)
+	}
+	ids := make([]string, 0, len(cands))
+	for id := range cands {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	best, bestArc, found := "", 0.0, false
+	for _, id := range ids {
+		ll, ok := stopLL[id]
+		if !ok || (ll == geo.LL{}) {
+			continue
+		}
+		near, at := math.Inf(1), 0.0
+		for i, p := range pts {
+			dx, dy := (p.Lon-ll.Lon)*kx, (p.Lat-ll.Lat)*ky
+			if d := dx*dx + dy*dy; d < near {
+				near, at = d, arc[i]
+			}
+		}
+		if !found || (first && at < bestArc) || (!first && at > bestArc) {
+			best, bestArc, found = id, at, true
+		}
+	}
+	return best, found
 }
 
 // orderedStops flattens a stop_sequence→stop_id map into riding order.
@@ -558,7 +662,14 @@ func seqHash(order []string) string {
 // the last stop — relay loops, yard leads — never draws (it is not
 // service), and on a loop shape the earliest-arrival rule cuts exactly
 // the return half.
-func trimToStops(pts []geo.LL, first, last geo.LL) []geo.LL {
+//
+// "Earliest" for the last terminal means earliest AFTER the calls before
+// it. via is every stop in riding order; a shape that passes its own
+// terminus on the way out is not finished there. The Circle's
+// Hammersmith→Edgware Road pattern reaches Edgware Road nine stops in,
+// rides the whole circle and terminates there 28 stops later — cut at
+// the first pass it was 6 km of shape for 37 calls.
+func trimToStops(pts []geo.LL, first, last geo.LL, via []geo.LL) []geo.LL {
 	if len(pts) < 2 || (first == geo.LL{}) || (last == geo.LL{}) {
 		return pts
 	}
@@ -572,21 +683,40 @@ func trimToStops(pts []geo.LL, first, last geo.LL) []geo.LL {
 	for i := 1; i < len(pts); i++ {
 		arc[i] = arc[i-1] + math.Sqrt(d2(pts[i], pts[i-1]))
 	}
-	find := func(stop geo.LL) float64 {
+	// find: the first point at or past index from within snap of the
+	// stop, else the nearest one there
+	find := func(stop geo.LL, from int) int {
 		const snap2 = 45.0 * 45.0
-		best, bestArc := math.Inf(1), 0.0
-		for i, p := range pts {
-			d := d2(p, stop)
+		best, bestI := math.Inf(1), from
+		for i := from; i < len(pts); i++ {
+			d := d2(pts[i], stop)
 			if d <= snap2 {
-				return arc[i]
+				return i
 			}
 			if d < best {
-				best, bestArc = d, arc[i]
+				best, bestI = d, i
 			}
 		}
-		return bestArc
+		return bestI
 	}
-	a1, a2 := find(first), find(last)
+	i1 := find(first, 0)
+	// ride the calls in order: each is looked for only past the one
+	// before, and one the shape never comes near is skipped rather than
+	// trusted to its nearest point
+	from := 0
+	if len(via) > 2 {
+		const near2 = 150.0 * 150.0
+		from = i1
+		for _, st := range via[1 : len(via)-1] {
+			if (st == geo.LL{}) {
+				continue
+			}
+			if k := find(st, from); d2(pts[k], st) <= near2 {
+				from = k
+			}
+		}
+	}
+	a1, a2 := arc[i1], arc[find(last, from)]
 	if a2 < a1 {
 		a1, a2 = a2, a1
 	}

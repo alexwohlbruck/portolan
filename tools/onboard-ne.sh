@@ -16,7 +16,9 @@ for region in us-northeast us-south; do
 done
 region_for() { case "$1" in marc|vre|baltimore-*) echo us-south;; *) echo us-northeast;; esac; }
 for f in septa-rail septa patco path nj-transit-rail marc baltimore-metro baltimore-light-rail vre hartford-line; do
-  bbox=$(jq -r --arg f "$f" '.feeds[$f].bbox | join(",")' portolan.json)
+  # 0.03° past the window: chart keeps shapes ~2 km beyond the bbox, and
+  # they need track under them there (see rail() in tools/feed.sh)
+  bbox=$(jq -r --arg f "$f" '.feeds[$f].bbox | [.[0]-0.03, .[1]-0.03, .[2]+0.03, .[3]+0.03] | join(",")' portolan.json)
   region=$(region_for "$f")
   echo "== $f: extract ($region, $bbox)"
   osmium extract -b "$bbox" "build/pbf/$region-railall.osm.pbf" -o "build/pbf/$f.osm.pbf" --overwrite \

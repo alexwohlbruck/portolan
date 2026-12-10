@@ -29,7 +29,12 @@ func init() {
 // Params are the centerline dials. Defaults are the values that survived
 // production tuning in attempt two (see docs/LESSONS.md).
 type Params struct {
-	Reach       float64 // cross-section half-length (m); membership radius
+	Reach float64 // cross-section half-length (m); membership radius
+	// Foreign marks member tracks ridden only by services that are not on
+	// this line. They must be through members in the full sense — along
+	// ThroughFrac of the line — to vote (see throughMembers). Nil means
+	// every member is the line's own.
+	Foreign     map[*geo.Line]bool
 	StrandGap   float64 // offsets farther apart than this are distinct tracks
 	SpanProbe   float64 // membership persistence probe distance along arc (m)
 	ThroughFrac float64 // member must be present along this fraction to vote
@@ -776,7 +781,13 @@ func throughMembers(cl *geo.Line, members []*geo.Line, p Params) []*geo.Line {
 				run = 0
 			}
 		}
-		if float64(bestRun)*12.0 >= runM {
+		// ...for the line's OWN steel. The run exception exists so a
+		// line keeps its opposite track; a track only other services
+		// ride gets no such benefit of the doubt. The 4·5's tube holds
+		// within reach of the 1's last 300 m into South Ferry, 55 m away
+		// for the kilometre before, and on the strength of that run
+		// voted the 1's median halfway over to itself.
+		if !p.Foreign[m] && float64(bestRun)*12.0 >= runM {
 			through = append(through, m)
 			continue
 		}
