@@ -112,6 +112,12 @@ rail() { # $1 = feed key
   out=$(get "$feed" rail)
   [ -n "$out" ] || { echo "$feed: no 'rail' path in $CFG"; exit 2; }
   bbox "$feed"
+  # the track must reach past the window: chart keeps every shape ~2 km
+  # (0.02°) beyond the bbox so a line runs off the map, and a shape with
+  # no track under it is bridged, not matched. Fetched for the bbox alone,
+  # Paris bridged 830 km of RER and Transilien in that band.
+  w=$(python3 -c "print($w-0.03)"); s=$(python3 -c "print($s-0.03)")
+  e=$(python3 -c "print($e+0.03)"); n=$(python3 -c "print($n+0.03)")
 
   # every drawable infrastructure class (docs/MODES.md): the rail family
   # plus cable-supported aerialways. disused|construction ride along

@@ -435,6 +435,9 @@ func ChartCtx(ctx context.Context, o ChartOpts, logf func(string, ...any)) error
 		before := len(rail)
 		rail = clipPatterns(rail, o.BBox)
 		logf("chart: bbox clip: %d patterns → %d in-window pieces", before, len(rail))
+		if bare := marginWithoutTrack(rail, o.BBox, tracks, frame); bare >= 5 {
+			logf("WARNING chart: %.0f pattern-km in the window margin have no track under them — the rail extract stops short of the ~2 km the shapes are kept for, and those stretches will be bridged, not matched (refetch: tools/feed.sh rail)", bare)
+		}
 	}
 	if len(o.Exclude) > 0 {
 		before := len(rail)
@@ -487,6 +490,54 @@ func ChartCtx(ctx context.Context, o ChartOpts, logf func(string, ...any)) error
 	}
 	logf("match: %d patterns → %d paths (%.1fs)",
 		len(rail), len(paths), time.Since(t0).Seconds())
+	// A TRAM cannot leave its rails. A streetcar pattern that fails the
+	// match gate while the same route has patterns that pass it is not a
+	// hole in the extract — the rails are demonstrably there — it is the
+	// agency publishing a diversion or a replacement bus under the
+	// streetcar's route id: Toronto files the 507's shuttle along Lake
+	// Shore, 98% of it on streets with no track, as a 507. Drawn, it is a
+	// tram line where no tram can run. Those patterns are left off the
+	// map, and their kerbside stops with them (the stations stage reads
+	// the patterns); the route stays on it by the ones that ride track. A
+	// route with NO passing pattern is kept and judged by the gate below
+	// as before — that one may really be an unmapped line.
+	{
+		//
+		// The same goes, for any rail mode, for the RARE variant: a
+		// pattern carrying under a tenth of its route's trips that fails
+		// while the rest pass is a depot run or a one-off diversion (the
+		// Elizabeth line's fifteen daily moves into Ilford depot), and a
+		// chord through a yard is not worth drawing as a railway.
+		rides, trips := map[string]bool{}, map[string]int{}
+		for _, p := range paths {
+			trips[p.Pattern.Route.ID] += p.Pattern.Trips
+			if _, _, bad := unmatchedGap(p); !bad {
+				rides[p.Pattern.Route.ID] = true
+			}
+		}
+		dropped := map[[2]string]bool{}
+		kept := paths[:0:0]
+		for _, p := range paths {
+			md := mode.Of(p.Pattern.Route.Type)
+			if _, _, bad := unmatchedGap(p); bad && rides[p.Pattern.Route.ID] && md.Trunked() && md != mode.Ferry &&
+				(md == mode.Tram || 10*p.Pattern.Trips < trips[p.Pattern.Route.ID]) {
+				dropped[[2]string{p.Pattern.Route.ID, p.Pattern.ShapeID}] = true
+				continue
+			}
+			kept = append(kept, p)
+		}
+		if len(dropped) > 0 {
+			logf("match: %d pattern(s) run mostly off the rails their route has (diversion, replacement bus or depot run) — not drawn", len(dropped))
+			paths = kept
+			pats := rail[:0:0]
+			for _, pt := range rail {
+				if !dropped[[2]string{pt.Route.ID, pt.ShapeID}] {
+					pats = append(pats, pt)
+				}
+			}
+			rail = pats
+		}
+	}
 	fid := stages.ShapeFidelity(paths, frame)
 	logf("match: %.1f of %.0f pattern-km ride more than %.0f m off their own shape (%.2f%%), %.1f km bridged",
 		fid.Off/1000, fid.Total/1000, stages.OffShape, fid.Pct(), fid.Bridged/1000)
@@ -536,13 +587,7 @@ func ChartCtx(ctx context.Context, o ChartOpts, logf func(string, ...any)) error
 			if mode.Of(p.Pattern.Route.Type) == mode.Ferry {
 				continue
 			}
-			gap := 0.0
-			for _, st := range p.Steps {
-				if st.Piece == -1 && st.Gap != nil {
-					gap += st.Gap.Len()
-				}
-			}
-			if tot := p.Line.Len(); tot > 0 && gap/tot > 0.25 && gap > 2000 {
+			if gap, tot, isBad := unmatchedGap(p); isBad {
 				bad = append(bad, fmt.Sprintf("%s/%s (%.0f%% gap, %.0f km)",
 					p.Pattern.Route.ID, p.Pattern.ShapeID, 100*gap/tot, gap/1000))
 			}
@@ -1390,6 +1435,50 @@ func clipPatterns(pats []gtfs.Pattern, bbox []float64) []gtfs.Pattern {
 	return out
 }
 
+// marginWithoutTrack measures how much of the patterns lies in the clip
+// margin with no track in reach. clipPatterns keeps a shape ~2 km past the
+// window so a line runs off the map; a rail extract fetched for the window
+// alone has only the ways that straddle its edge out there, and a shape
+// with no track under it is not matched, it is bridged. Every RER and
+// Transilien line leaving Paris drew its last kilometres that way — 830 km
+// bridged and 46 patterns failed in one build, 5 km and none once the
+// extract covered the margin. Nothing in the output says so, so the build
+// does: this is the kilometres to expect.
+func marginWithoutTrack(pats []gtfs.Pattern, bbox []float64, tracks []bundle.Track, frame geo.Frame) float64 {
+	const cell = 75.0 // a vertex is "on track" with rail in its 3×3 cells
+	type key struct{ x, y int }
+	at := func(p geo.Pt) key { return key{int(math.Floor(p.X / cell)), int(math.Floor(p.Y / cell))} }
+	has := map[key]bool{}
+	for _, t := range tracks {
+		for _, q := range t.Line.Resample(cell / 2) {
+			has[at(q)] = true
+		}
+	}
+	bare := func(ll geo.LL) bool {
+		if ll.Lon >= bbox[0] && ll.Lon <= bbox[2] && ll.Lat >= bbox[1] && ll.Lat <= bbox[3] {
+			return false // inside the window a hole is the extract's own
+		}
+		k := at(frame.ToXY(ll))
+		for dx := -1; dx <= 1; dx++ {
+			for dy := -1; dy <= 1; dy++ {
+				if has[key{k.x + dx, k.y + dy}] {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	km := 0.0
+	for _, pat := range pats {
+		for i := 1; i < len(pat.Shape); i++ {
+			if bare(pat.Shape[i-1]) && bare(pat.Shape[i]) {
+				km += runLenKm(pat.Shape[i-1 : i+1])
+			}
+		}
+	}
+	return km
+}
+
 // excludePatterns is clipPatterns inverted: cut every shape AGAINST the
 // windows, keeping the maximal runs outside all of them. This is how a
 // continental feed cedes territory to a GROUP build that draws it there
@@ -1529,4 +1618,18 @@ func serviceInfoFor(o ChartOpts) (*gtfs.ServiceInfo, error) {
 		return nil, fmt.Errorf("inline tables carry no service calendar")
 	}
 	return LoadServiceInfo(o.GTFS)
+}
+
+// unmatchedGap: how much of a matched path is bridge rather than track,
+// and whether that fails the match gate — a quarter of the route AND a
+// real distance, so an OSM pothole under one station throat does not
+// fail a city.
+func unmatchedGap(p stages.Path) (gap, tot float64, bad bool) {
+	for _, st := range p.Steps {
+		if st.Piece == -1 && st.Gap != nil && !st.OnTrack {
+			gap += st.Gap.Len()
+		}
+	}
+	tot = p.Line.Len()
+	return gap, tot, tot > 0 && gap/tot > 0.25 && gap > 2000
 }

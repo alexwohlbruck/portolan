@@ -283,6 +283,8 @@ func loadFiles(files map[string]opener, path string, coverFrac float64,
 		ok                  bool
 	}
 	shapeEnds := map[string]*ends{}
+	// tripEnds: the same, per trip — see widestEnds below
+	tripEnds := map[string]*ends{}
 	shapeStops := map[string]map[string]bool{}
 	// shapeOrder is the stop sequence BY stop_sequence number, which
 	// StopIDs (sorted) throws away. Keyed by seq rather than appended so
@@ -343,6 +345,18 @@ func loadFiles(files map[string]opener, path string, coverFrac float64,
 						e.lastSeq, e.lastStop = seq, sid
 					}
 					e.ok = true
+					te := tripEnds[v[0]]
+					if te == nil {
+						te = &ends{}
+						tripEnds[v[0]] = te
+					}
+					if !te.ok || seq < te.firstSeq {
+						te.firstSeq, te.firstStop = seq, sid
+					}
+					if !te.ok || seq > te.lastSeq {
+						te.lastSeq, te.lastStop = seq, sid
+					}
+					te.ok = true
 				})
 		}()
 	}
@@ -376,6 +390,45 @@ func loadFiles(files map[string]opener, path string, coverFrac float64,
 		s := shapes[id]
 		sort.Slice(s, func(i, j int) bool { return s[i].seq < s[j].seq })
 		shapes[id] = s
+	}
+	// A shape's terminals are NOT the stops with its lowest and highest
+	// stop_sequence. Sequence numbers are per trip, and short-turn trips
+	// ride the same shape_id as the full run: LA Metro's eastbound E Line
+	// shape carries 750 trips from Downtown Santa Monica and 29 that start
+	// three stops in at Expo/Bundy, every one of them numbered from 1 —
+	// whichever row was read first named the terminal, and the line was
+	// drawn without its last 4 km to the coast. Where the trips on a shape
+	// disagree about where it starts or ends, the ends that reach furthest
+	// along the shape are the shape's.
+	if hasShapes {
+		firsts, lasts := map[string]map[string]bool{}, map[string]map[string]bool{}
+		for tid, te := range tripEnds {
+			sh := tripShape[tid]
+			if firsts[sh] == nil {
+				firsts[sh], lasts[sh] = map[string]bool{}, map[string]bool{}
+			}
+			firsts[sh][te.firstStop] = true
+			lasts[sh][te.lastStop] = true
+		}
+		for sh, e := range shapeEnds {
+			if len(firsts[sh]) < 2 && len(lasts[sh]) < 2 {
+				continue
+			}
+			raw := shapes[sh]
+			if len(raw) < 2 {
+				continue
+			}
+			pts := make([]geo.LL, len(raw))
+			for i, sp := range raw {
+				pts[i] = sp.ll
+			}
+			if f, ok := widestEnd(pts, firsts[sh], stopLL, true); ok {
+				e.firstStop = f
+			}
+			if l, ok := widestEnd(pts, lasts[sh], stopLL, false); ok {
+				e.lastStop = l
+			}
+		}
 	}
 	// SHAPELESS: fold the per-trip sequences into patterns. Two trips
 	// with the same ordered stop list are the same pattern, exactly as
@@ -486,6 +539,44 @@ func loadFiles(files map[string]opener, path string, coverFrac float64,
 		}
 	}
 	return feed, nil
+}
+
+// widestEnd picks, from the stops that some trip on a shape starts at
+// (first) or ends at, the one furthest out along the shape: the earliest
+// for a start, the latest for an end. A stop is placed at the shape point
+// nearest it; ties and equal positions fall to the smaller stop id, so
+// the choice does not depend on map order.
+func widestEnd(pts []geo.LL, cands map[string]bool, stopLL map[string]geo.LL, first bool) (string, bool) {
+	kx := 111320 * math.Cos(pts[0].Lat*math.Pi/180)
+	const ky = 111320.0
+	arc := make([]float64, len(pts))
+	for i := 1; i < len(pts); i++ {
+		dx, dy := (pts[i].Lon-pts[i-1].Lon)*kx, (pts[i].Lat-pts[i-1].Lat)*ky
+		arc[i] = arc[i-1] + math.Hypot(dx, dy)
+	}
+	ids := make([]string, 0, len(cands))
+	for id := range cands {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	best, bestArc, found := "", 0.0, false
+	for _, id := range ids {
+		ll, ok := stopLL[id]
+		if !ok || (ll == geo.LL{}) {
+			continue
+		}
+		near, at := math.Inf(1), 0.0
+		for i, p := range pts {
+			dx, dy := (p.Lon-ll.Lon)*kx, (p.Lat-ll.Lat)*ky
+			if d := dx*dx + dy*dy; d < near {
+				near, at = d, arc[i]
+			}
+		}
+		if !found || (first && at < bestArc) || (!first && at > bestArc) {
+			best, bestArc, found = id, at, true
+		}
+	}
+	return best, found
 }
 
 // orderedStops flattens a stop_sequence→stop_id map into riding order.

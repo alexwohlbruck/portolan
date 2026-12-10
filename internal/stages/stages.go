@@ -44,6 +44,11 @@ type PathStep struct {
 	Piece int  // track-graph piece id, -1 for a gap
 	Rev   bool // ridden against the piece's storage orientation
 	Gap   *geo.Line
+	// OnTrack: this "gap" is a stretch of a real piece ridden part-way —
+	// the path left or joined it mid-length, so it could not be a whole
+	// piece step. It is track, not a bridge: drawn solid, not counted as
+	// bridged, and it does not weigh on the match gate.
+	OnTrack bool
 }
 
 // Network is the segment graph every stage after SPLIT operates on: edges

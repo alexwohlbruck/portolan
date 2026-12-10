@@ -73,8 +73,11 @@ func ShapeFidelity(paths []Path, frame geo.Frame) Fidelity {
 				off += ds
 			}
 		}
+		// a boat on open water is not a bridge over missing track: OSM
+		// maps few ferry lanes and a ferry rides its own shape between
+		// them by design, so only the rail and street layers count
 		for _, st := range pa.Steps {
-			if st.Piece == -1 && st.Gap != nil {
+			if st.Piece == -1 && st.Gap != nil && !st.OnTrack && patternLayer(pa.Pattern.Route.Type) != "seaway" {
 				f.Bridged += st.Gap.Len()
 			}
 		}

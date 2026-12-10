@@ -269,7 +269,7 @@ func Split(paths []Path, tracks []bundle.Track) (*Network, error) {
 			if haveGapMask {
 				acts = map[string]gtfs.Mask168{rid: gapMask}
 			}
-			ue = append(ue, uedge{from, to, st.Gap, map[string]bool{rid: true}, acts, true})
+			ue = append(ue, uedge{from, to, st.Gap, map[string]bool{rid: true}, acts, !st.OnTrack})
 		}
 	}
 
