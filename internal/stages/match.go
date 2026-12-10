@@ -103,6 +103,7 @@ const gapState = -1
 
 // dbgMatch gates match-stage diagnostics (PORTOLAN_DBGM=1).
 var dbgMatch = os.Getenv("PORTOLAN_DBGM") != ""
+var dbgMatch2 = os.Getenv("PORTOLAN_DBGM2")
 
 // crossoverWays: ways tagged service=crossover. Crossovers are kept in the
 // graph for CONNECTIVITY (dropping them severed the bridge→Broadway link),
@@ -474,6 +475,7 @@ func Match(patterns []gtfs.Pattern, ways []bundle.Track, frame geo.Frame) ([]Pat
 		return pa.ShapeID < pb.ShapeID
 	})
 
+	m.piers = ferryPiers(patterns, frame)
 	var out []Path
 	var laid []Path // trusted patterns' paths — the guide pool
 	for _, oi := range order {
@@ -490,7 +492,13 @@ func Match(patterns []gtfs.Pattern, ways []bundle.Track, frame geo.Frame) ([]Pat
 					"off-network", int(off[oi]*100), "% guide", guideID)
 			}
 		}
-		path, ok := m.matchOne(pat, frame, guide)
+		path, ok := Path{}, false
+		if mode.Of(pat.Route.Type) == mode.Ferry {
+			path, ok = m.routeFerry(pat, frame)
+		}
+		if !ok {
+			path, ok = m.matchOne(pat, frame, guide)
+		}
 		if !ok {
 			continue
 		}
@@ -765,6 +773,7 @@ type matcher struct {
 	// retyped: the subset of admit whose route has no native track at
 	// all — the feed mistyped it, and the admitted class is its own
 	retyped map[string]map[string]bool
+	piers     []geo.Pt    // every ferry stop of the feed (ferryPiers)
 }
 
 // walkScratch replaces walk()'s per-call map and slice allocations with
@@ -796,7 +805,7 @@ type walkRes struct {
 type candidate struct {
 	edge int     // directed edge id
 	emit float64 // emission cost at this sample
-	arc  float64 // where the sample projects, along the directed edge
+	arc  float64 // where the sample projects along the edge, in riding direction
 }
 
 // emitSample computes one sample's candidate list and gap emission — the
@@ -922,6 +931,12 @@ func (m *matcher) emitSample(pat gtfs.Pattern, q geo.Pt, i int, shape *geo.Line,
 		}
 		bonus := 0.0
 		switch {
+		case wantLayer == "street":
+			// No convergence pull on streets. It exists so a rail
+			// corridor's routes land on one track; a road beside an
+			// expressway is a different road, and the pull of every local
+			// bus laid on a service road dragged express buses off the
+			// expressway they ride, onto a road that never meets its ramp.
 		case m.usedBy[c.piece][pat.Route.ID]:
 			bonus = m.p.BonusRoute
 		case m.usedColor[c.piece][pat.Route.Color]:
@@ -1050,7 +1065,7 @@ func (m *matcher) matchOne(pat gtfs.Pattern, frame geo.Frame, guide []geo.Pt) (P
 	// PORTOLAN_DBGM2=<route>:<shape> dumps the emission table for ONE
 	// pattern — the way to see WHY a stretch went to GAP instead of
 	// theorizing about it. Debug family (PORTOLAN_DBG*).
-	if want := os.Getenv("PORTOLAN_DBGM2"); want != "" &&
+	if want := dbgMatch2; want != "" &&
 		want == pat.Route.ID+":"+pat.ShapeID {
 		for i := 0; i < n; i++ {
 			best := math.Inf(1)
@@ -1066,16 +1081,15 @@ func (m *matcher) matchOne(pat gtfs.Pattern, frame geo.Frame, guide []geo.Pt) (P
 		}
 	}
 
-	// Viterbi
+	// Viterbi. dp rows are DENSE — one slot per candidate plus a final
+	// gap slot — because a sample's states are exactly its candidate
+	// edges (unique: distinct pieces × two directions) plus GAP. The
+	// per-sample map this replaces was 20 000 live maps on an intercity
+	// pattern. An unreached slot keeps cost +Inf, which is inert in
+	// every comparison below, exactly as absence from the map was.
 	type cell struct {
 		cost float64
-		prev int     // state at the previous sample
-		arc  float64 // where this sample sits along the state's edge
-	}
-	dp := make([]map[int]cell, n)
-	dp[0] = map[int]cell{gapState: {gapEmit[0], gapState, 0}}
-	for _, c := range cands[0] {
-		dp[0][c.edge] = cell{c.emit, gapState, c.arc}
+		prev int // state at the previous sample
 	}
 	// reach[i]: the most track one step into sample i may ride — the walk
 	// budget, the shape's own advance, and for a sample on a sparse chord
@@ -1111,18 +1125,50 @@ func (m *matcher) matchOne(pat gtfs.Pattern, frame geo.Frame, guide []geo.Pt) (P
 			}
 		}
 	}
+	stateOf := func(i, slot int) int {
+		if slot < len(cands[i]) {
+			return cands[i][slot].edge
+		}
+		return gapState
+	}
+	dp := make([][]cell, n)
+	mkRow := func(i int) []cell {
+		row := make([]cell, len(cands[i])+1)
+		for j := range row {
+			row[j] = cell{math.Inf(1), gapState}
+		}
+		return row
+	}
+	dp[0] = mkRow(0)
+	dp[0][len(cands[0])] = cell{gapEmit[0], gapState}
+	for j, c := range cands[0] {
+		dp[0][j] = cell{c.emit, gapState}
+	}
+	type pv struct {
+		state int
+		cost  float64
+		arc   float64
+	}
+	// Streets only: a step between samples must cover about as much street
+	// as it covers shape (Newson & Krumm's transition term). Bus shapes are
+	// dense surveys of the street ridden, and without this a side street a
+	// few metres nearer the shape won on emission alone: the path wandered
+	// round the block, took the wrong ramp of a cloverleaf, or backed up a
+	// piece to rejoin it. Rail keeps its tuned costs untouched.
+	travel := patternLayer(pat.Route.Type) == "street"
+	stepLen := shape.Len() / float64(max(n-1, 1))
+	var prevs []pv
 	for i := 1; i < n; i++ {
-		dp[i] = map[int]cell{}
+		dp[i] = mkRow(i)
 		// previous states sorted by cost: transition costs are ≥0, so the
 		// scan can stop once the running best beats the remaining prevs
-		type pv struct {
-			state int
-			cost  float64
-			arc   float64
-		}
-		var prevs []pv
-		for s, c := range dp[i-1] {
-			prevs = append(prevs, pv{s, c.cost, c.arc})
+		prevs = prevs[:0]
+		for j, c := range dp[i-1] {
+			arc := 0.0
+			if j < len(cands[i-1]) {
+				arc = cands[i-1][j].arc
+			}
+			prevs = append(prevs, pv{stateOf(i-1, j), c.cost, arc})
 		}
 		// state id breaks exact-cost ties: the old map-iteration order fed
 		// an unstable sort, which is run-to-run random exactly when a tie
@@ -1134,7 +1180,7 @@ func (m *matcher) matchOne(pat gtfs.Pattern, frame geo.Frame, guide []geo.Pt) (P
 			return prevs[a].state < prevs[b].state
 		})
 
-		relax := func(state int, emit, arc float64) {
+		relax := func(slot, state int, emit, arc float64) {
 			best := math.Inf(1)
 			bestPrev := gapState
 			for _, u := range prevs {
@@ -1145,33 +1191,45 @@ func (m *matcher) matchOne(pat gtfs.Pattern, frame geo.Frame, guide []geo.Pt) (P
 				if m.unsupported(u.state, u.arc, state, arc, turns[i]) > reach[i] {
 					continue
 				}
+				if travel && !math.IsInf(t, 1) && u.state != gapState && state != gapState {
+					t += travelPen * math.Abs(m.streetDist(u.state, u.arc, state, arc)-stepLen)
+				}
 				if u.cost+t < best {
 					best = u.cost + t
 					bestPrev = u.state
 				}
 			}
 			if !math.IsInf(best, 1) {
-				dp[i][state] = cell{best + emit, bestPrev, arc}
+				dp[i][slot] = cell{best + emit, bestPrev}
 			}
 		}
-		for _, c := range cands[i] {
-			relax(c.edge, c.emit, c.arc)
+		for j, c := range cands[i] {
+			relax(j, c.edge, c.emit, c.arc)
 		}
-		relax(gapState, gapEmit[i], 0)
+		relax(len(cands[i]), gapState, gapEmit[i], 0)
 	}
 
 	// backtrack (smallest state id wins exact-cost ties — the map
 	// iteration here was run-to-run random exactly when a tie could matter)
 	last, best := gapState, math.Inf(1)
-	for s, c := range dp[n-1] {
-		if c.cost < best || (c.cost == best && s < last) {
+	for j, c := range dp[n-1] {
+		if s := stateOf(n-1, j); c.cost < best || (c.cost == best && s < last) {
 			best, last = c.cost, s
 		}
 	}
 	states := make([]int, n)
 	states[n-1] = last
 	for i := n - 1; i > 0; i-- {
-		states[i-1] = dp[i][states[i]].prev
+		slot := len(cands[i])
+		if states[i] != gapState {
+			for j, c := range cands[i] {
+				if c.edge == states[i] {
+					slot = j
+					break
+				}
+			}
+		}
+		states[i-1] = dp[i][slot].prev
 	}
 	return m.assemble(pat, shape, states, turns, shapeArc)
 }
@@ -1195,6 +1253,30 @@ func (m *matcher) matchOne(pat gtfs.Pattern, frame geo.Frame, guide []geo.Pt) (P
 // barring them moved hooks rather than removed them (the F ran 430 m
 // down 6 Av and back).
 const unshapedReversePen = barredGap / 10
+
+// travelPen: cost per metre that a street step's length differs from the
+// shape step it stands for.
+const travelPen = 1.0
+
+// streetDist: metres ridden from arc au on edge u to arc av on edge v.
+// Backing up along one edge comes out as a long trip, not a short one.
+func (m *matcher) streetDist(u int, au float64, v int, av float64) float64 {
+	if u == v {
+		if av >= au {
+			return av - au
+		}
+		return 2*(au-av) + m.g.edges[u].Line.Len()
+	}
+	w, ok := m.walks[[2]int{u, v}]
+	if !ok || !w.ok {
+		return math.Inf(1)
+	}
+	d := m.g.edges[u].Line.Len() - au + av
+	for _, e := range w.via {
+		d += m.g.edges[e].Line.Len()
+	}
+	return d
+}
 
 // trans is the cost of moving between states across one sample step.
 // turns says whether the shape itself doubles back at this step.
@@ -1438,7 +1520,7 @@ func (m *matcher) assemble(pat gtfs.Pattern, shape *geo.Line,
 				last = s
 				continue
 			}
-			if want := os.Getenv("PORTOLAN_DBGM2"); want != "" &&
+			if want := dbgMatch2; want != "" &&
 				want == pat.Route.ID+":"+pat.ShapeID && len(w.via) > 0 {
 				wl := 0.0
 				for _, e := range w.via {
@@ -1459,7 +1541,7 @@ func (m *matcher) assemble(pat gtfs.Pattern, shape *geo.Line,
 	}
 	// PORTOLAN_DBGM2: where exactly did the DP fall to GAP? Arc ranges in
 	// km along the shape — the coordinates to aim the next probe at.
-	if want := os.Getenv("PORTOLAN_DBGM2"); want != "" &&
+	if want := dbgMatch2; want != "" &&
 		want == pat.Route.ID+":"+pat.ShapeID {
 		for _, ev := range events {
 			if ev.edge == gapState {
@@ -1672,6 +1754,13 @@ func (m *matcher) assemble(pat gtfs.Pattern, shape *geo.Line,
 				anchorDist := g.nodes[g.edges[events[i-1].edge].To].At.
 					Dist(g.nodes[g.edges[events[i+1].edge].From].At)
 				budget := math.Max(m.p.MaxWalk, 4*math.Max(gapArc, anchorDist)+400)
+				if patternLayer(pat.Route.Type) == "street" {
+					// a bus shape is a survey of the street ridden: a
+					// walk much longer than the gap is a U-turn loop
+					// through an interchange, not the bus's route, and
+					// the shape itself draws the gap better
+					budget = 1.3*math.Max(gapArc, anchorDist) + 60
+				}
 				// GAP has no memory, so the DP can come out of one on the
 				// OTHER track of the pair it went in on, partway down it.
 				// When the far piece runs right beside the end of the near

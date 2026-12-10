@@ -222,6 +222,10 @@ type ChartOpts struct {
 	// gtfs_ids entries. The chart CLI fills it from --onestop; sync
 	// (phase 3) fills it from the registry's onestop fields.
 	Onestop map[string]string
+	// PeerGTFS: comma list of neighbouring operators' feeds. Only their
+	// stops.txt is read, as a second opinion on where a shared stop
+	// stands (busstops.go); nothing of theirs is drawn or exported.
+	PeerGTFS string
 	// ExportGTFS: a directory to write ADJUSTED copies of the source
 	// feeds into — each input zip again, with shapes.txt geometry
 	// replaced by the matched track walk (export.go). Path-only like
@@ -259,13 +263,83 @@ func ChartCtx(ctx context.Context, o ChartOpts, logf func(string, ...any)) error
 	if err != nil {
 		return err
 	}
-	if len(ways) == 0 {
-		return fmt.Errorf("no regular-service rail ways in %s", o.Rail)
+	// Streets load up front because a bus-only operator has no rail at all:
+	// its extract is legitimately empty, and bailing on that made every
+	// bus-only agency unbuildable — 192 of them in a US-wide run.
+	var sways []osm.Way
+	if o.Streets != "" {
+		if sways, err = osm.LoadStreets(o.Streets); err != nil {
+			return err
+		}
+	}
+	// With only stops, a bus-only feed still names its signs; the window
+	// stands in for the pools it would otherwise be centered on.
+	stopsOnly := len(ways) == 0 && len(sways) == 0
+	if stopsOnly && (o.Stops == "" || len(o.BBox) != 4) {
+		return fmt.Errorf("no regular-service rail ways in %s and no street extract", o.Rail)
 	}
 	// The projection center comes from the REGULAR pool only — service
 	// ways joining FrameOf would shift every emitted coordinate in every
-	// existing build by rounding.
-	frame := FrameOf(ways)
+	// existing build by rounding. Streets are held out for that same
+	// reason, so every feed that HAS rail keeps byte-identical geometry.
+	// A bus-only feed has no rail pool to center on, so there — and only
+	// there — the frame falls back to the streets.
+	frameWays := ways
+	if len(frameWays) == 0 {
+		frameWays = sways
+	}
+	frame := FrameOf(frameWays)
+	if stopsOnly {
+		frame = geo.NewFrame(geo.LL{Lon: (o.BBox[0] + o.BBox[2]) / 2, Lat: (o.BBox[1] + o.BBox[3]) / 2})
+	}
+	var (
+		feed *gtfs.Feed
+		rail []gtfs.Pattern
+	)
+	if o.GTFS != "" {
+		loadCover := d.Cover
+		if o.Scenario != "" {
+			loadCover = 1.01 // scenario selection replaces union pruning
+		}
+		// rail filter at the load: the stop_times sweep (5.8M rows on Chicago,
+		// ~95% bus) skips foreign trips with one map miss, and bus shapes never
+		// parse. The kept patterns are identical — the same predicate re-runs
+		// below on what used to be the full set.
+		drawable := func(r gtfs.Route) bool {
+			c := mode.Of(r.Type)
+			if c.Hidden() {
+				return false
+			}
+			if c == mode.Bus {
+				return o.Streets != ""
+			}
+			return c.Drawable()
+		}
+		// Buses that cannot be drawn still load when there are stops to
+		// name: their signs take OSM names whether or not their lines draw.
+		load := func(r gtfs.Route) bool {
+			return drawable(r) || o.Stops != "" && mode.Of(r.Type) == mode.Bus
+		}
+		if feed, err = loadFeeds(o, o.GTFS, loadCover, load); err != nil {
+			return err
+		}
+		for _, pat := range feed.Patterns {
+			if drawable(pat.Route) {
+				rail = append(rail, pat)
+			}
+		}
+		logf("chart: %d drawable patterns of %d total", len(rail), len(feed.Patterns))
+		// Nothing to draw (an intercity bus feed with no street layer) means
+		// nothing can match: skip the yards and strands of a national extract.
+		if len(rail) == 0 {
+			ways, svcWays, sways = nil, nil, nil
+		}
+	}
+	if len(o.BBox) == 4 {
+		ways = windowWays(ways, o.BBox)
+		svcWays = windowWays(svcWays, o.BBox)
+		sways = windowWays(sways, o.BBox)
+	}
 	xover := map[string]bool{}
 	for _, w := range ways {
 		if w.Tags["service"] == "crossover" {
@@ -286,16 +360,19 @@ func ChartCtx(ctx context.Context, o ChartOpts, logf func(string, ...any)) error
 		return ts
 	}
 	tracks := toTracks(ways)
+	{
+		cls := make(map[string]string, len(ways))
+		for _, w := range ways {
+			cls[w.ID] = w.Tags["railway"]
+		}
+		tracks = stages.WeldSeaways(tracks, cls)
+	}
 	// streets are a separate opt-in layer for bus matching: they join the
 	// class/level maps and the MATCH graph, but never the strand pool —
 	// a street way IS the drawn road centerline already, and 100k street
 	// lines through bundling would be pure cost.
 	var streetTracks []bundle.Track
-	if o.Streets != "" {
-		sways, serr := osm.LoadStreets(o.Streets)
-		if serr != nil {
-			return serr
-		}
+	if len(sways) > 0 {
 		streetTracks = toTracks(sways)
 		ways = append(ways, sways...)
 	}
@@ -366,41 +443,26 @@ func ChartCtx(ctx context.Context, o ChartOpts, logf func(string, ...any)) error
 		logf("chart: no GTFS — strands dump only")
 		return nil
 	}
-	loadCover := d.Cover
-	if o.Scenario != "" {
-		loadCover = 1.01 // scenario selection replaces union pruning
-	}
-	// rail filter at the load: the stop_times sweep (5.8M rows on Chicago,
-	// ~95% bus) skips foreign trips with one map miss, and bus shapes never
-	// parse. The kept patterns are identical — the same predicate re-runs
-	// below on what used to be the full set.
-	drawable := func(r gtfs.Route) bool {
-		c := mode.Of(r.Type)
-		if c.Hidden() {
-			return false
+	// One parse for the whole build: LoadServiceInfo reads stop_times end
+	// to end (a gigabyte on the big feeds), and two sites below need it.
+	var (
+		siMemo    *gtfs.ServiceInfo
+		siMemoErr error
+		siLoaded  bool
+	)
+	serviceInfo := func() (*gtfs.ServiceInfo, error) {
+		if !siLoaded {
+			siLoaded = true
+			siMemo, siMemoErr = LoadServiceInfo(o.GTFS)
 		}
-		if c == mode.Bus {
-			return o.Streets != ""
-		}
-		return c.Drawable()
+		return siMemo, siMemoErr
 	}
-	feed, err := loadFeeds(o, o.GTFS, loadCover, drawable)
-	if err != nil {
-		return err
-	}
-	var rail []gtfs.Pattern
-	for _, pat := range feed.Patterns {
-		if drawable(pat.Route) {
-			rail = append(rail, pat)
-		}
-	}
-	logf("chart: %d drawable patterns of %d total", len(rail), len(feed.Patterns))
 	// scenario selection runs BEFORE the bbox clip: clipping rewrites a
 	// pattern's ShapeID to "<shape>#clipN", and a scenario names patterns
 	// by (route, shape) — filtering after the clip silently dropped every
 	// pattern that touched the window edge.
 	if o.Scenario != "" {
-		si, err := LoadServiceInfo(o.GTFS)
+		si, err := serviceInfo()
 		if err != nil {
 			return fmt.Errorf("scenario build: %w", err)
 		}
@@ -451,6 +513,11 @@ func ChartCtx(ctx context.Context, o ChartOpts, logf func(string, ...any)) error
 		stages.SetDbg3(frame.ToXY(geo.LL{Lat: la, Lon: lo}))
 	}
 	stages.SetFerryRoutes(routeSetOf(feed.Routes, mode.Ferry))
+	stopLL := make(map[string]geo.LL, len(feed.Stops))
+	for id, s := range feed.Stops {
+		stopLL[id] = s.LL
+	}
+	stages.SetStopCoords(stopLL)
 	// per-pattern activity masks power dynamic time rendering AND per-
 	// segment service (docs/DYNAMIC-SERVICE.md): SPLIT ORs them onto the
 	// edges each pattern rides, so a short-turned route's tail carries
@@ -458,7 +525,7 @@ func ChartCtx(ctx context.Context, o ChartOpts, logf func(string, ...any)) error
 	// a usable calendar builds a map without acts and the viewer falls
 	// back to route-level masks.
 	var patActs map[string]gtfs.Mask168
-	if si, err := LoadServiceInfo(o.GTFS); err == nil {
+	if si, err := serviceInfo(); err == nil {
 		pm := si.PatternMasks()
 		patActs = make(map[string]gtfs.Mask168, len(pm))
 		for k, m := range pm {
@@ -538,6 +605,7 @@ func ChartCtx(ctx context.Context, o ChartOpts, logf func(string, ...any)) error
 			rail = pats
 		}
 	}
+	stages.TidyBusPaths(paths, frame)
 	fid := stages.ShapeFidelity(paths, frame)
 	logf("match: %.1f of %.0f pattern-km ride more than %.0f m off their own shape (%.2f%%), %.1f km bridged",
 		fid.Off/1000, fid.Total/1000, stages.OffShape, fid.Pct(), fid.Bridged/1000)
@@ -552,9 +620,30 @@ func ChartCtx(ctx context.Context, o ChartOpts, logf func(string, ...any)) error
 		return err
 	}
 	if o.ExportGTFS != "" && o.GTFS != "" {
-		if err := exportGTFS(o.ExportGTFS, o.GTFS, paths, frame, logf); err != nil {
+		if err := exportGTFS(o.ExportGTFS, o.GTFS, paths, frame, style.Active(), logf); err != nil {
 			return fmt.Errorf("EXPORT: %w", err)
 		}
+	}
+	// MATCH, the paths dump and the export were the last readers of the
+	// source shape polylines and of the per-step way tokens: everything
+	// downstream reads a path's Line, Steps and pattern metadata (route,
+	// ids, terminals). Dropping the references here releases every input
+	// shape — the largest retained input on a metro build — for the rest
+	// of it.
+	var busSides, tramSides map[string]stopSide
+	if o.Stops != "" {
+		busSides = stopSides(feed.Patterns, mode.Bus, false, feed.Stops, frame)
+		tramSides = stopSides(feed.Patterns, mode.Tram, true, feed.Stops, frame)
+	}
+	for i := range paths {
+		paths[i].Pattern.Shape = nil
+		paths[i].WayIDs = nil
+	}
+	for i := range rail {
+		rail[i].Shape = nil
+	}
+	for i := range feed.Patterns {
+		feed.Patterns[i].Shape = nil
 	}
 	// PORTOLAN_MATCH_ONLY=1: stop after MATCH + the paths dump. Debug
 	// family (PORTOLAN_DBG*): iterating on a match diagnosis pays SPLIT's
@@ -617,7 +706,7 @@ func ChartCtx(ctx context.Context, o ChartOpts, logf func(string, ...any)) error
 	return layout(layoutIn{
 		ctx: ctx, o: o, d: d, frame: frame, t0: t0,
 		net: net, feed: feed, rail: railPaths, bus: busPaths,
-		pats: rail, acts: patActs,
+		pats: rail, acts: patActs, tracks: matchTracks, busSides: busSides, tramSides: tramSides,
 	}, logf)
 }
 
@@ -644,6 +733,15 @@ type layoutIn struct {
 	// pats: the patterns the stations stage groups stops from.
 	pats []gtfs.Pattern
 	acts map[string]gtfs.Mask168
+	// tracks: the slice MATCH and SPLIT ran on, which path steps index
+	// into. Nil on a corridor graph: there are no OSM ways to attribute.
+	tracks []bundle.Track
+	// busSides: which side of the street each bus stop is on, read off
+	// the source shapes before they were released.
+	busSides map[string]stopSide
+	// tramSides: the same for tram stops, to find the platform on their
+	// own track.
+	tramSides map[string]stopSide
 }
 
 // layout: ORDER → FAIR → terminal cuts → stations → caterpillars → emit.
@@ -724,16 +822,46 @@ func layout(in layoutIn, logf func(string, ...any)) error {
 	// OSM stop matching: give each station its OSM object id, and adopt
 	// the name on the sign over the feed's bookkeeping. Entirely opt-in —
 	// a city with no stops extract loads nothing and matches nothing.
+	var busStops []Station
+	var poles map[string]geo.LL
 	if o.Stops != "" {
 		ostops, err := LoadOSMStops(o.Stops)
 		if err != nil {
 			return err
 		}
-		if len(ostops) > 0 {
+		if len(ostops) == 0 {
+			// the file is configured, so an empty load is a missing extract
+			// on this host, not an opted-out city
+			logf("WARNING osm stops: %s is missing or empty — stations ship without OSM ids", o.Stops)
+		} else {
 			ms := MatchOSMStops(sts, ostops, frame)
 			renamed := ApplyOSMStopMatches(sts, ms, style.Active().OSMStopNames)
 			logf("osm stops: %d/%d stations matched of %d osm stops, %d renamed",
 				len(ms), len(sts), len(ostops), renamed)
+			// buses draw no stations but their stops still have a sign
+			busStops = BuildBusStops(feed, feed.Patterns, o.BBox)
+			if len(busStops) > 0 {
+				bm := withSiblings(busStops, MatchOSMStops(busStops, ostops, frame))
+				br := ApplyOSMStopMatches(busStops, bm, style.Active().OSMStopNames)
+				poles = polePositions(busStops, ostops, func(id string) gtfs.Stop { return feed.Stops[id] },
+					in.busSides, frame, loadPeerStops(o.PeerGTFS, o.BBox, logf))
+				logf("osm stops: %d/%d bus stops matched, %d renamed, %d placed on their pole",
+					len(bm), len(busStops), br, len(poles))
+			}
+			plats, err := LoadOSMPlatforms(o.Stops)
+			if err != nil {
+				return err
+			}
+			onPlatform := platformPositions(feed.Stops, plats, in.tramSides, frame)
+			if len(onPlatform) > 0 {
+				if poles == nil {
+					poles = map[string]geo.LL{}
+				}
+				for id, ll := range onPlatform {
+					poles[id] = ll
+				}
+				logf("osm stops: %d tram stops moved onto their platform of %d mapped", len(onPlatform), len(plats))
+			}
 		}
 	}
 	// caterpillars: inline route bullets riding the ribbons, anchored on
@@ -758,6 +886,16 @@ func layout(in layoutIn, logf func(string, ...any)) error {
 		onestopByPrefix(o.GTFS, o.Onestop)); err != nil {
 		return err
 	}
+	// the corrected export says what the map says: stops.txt carries each
+	// stop's OSM name, and each matched bus stop stands on its OSM pole, so
+	// the planner sends riders to the sign
+	if o.ExportGTFS != "" && o.GTFS != "" {
+		n, err := fixExportStops(o.ExportGTFS, o.GTFS, stopFixes(signNames(sts, busStops), poles))
+		if err != nil {
+			return fmt.Errorf("EXPORT stops: %w", err)
+		}
+		logf("export: %d stops renamed or moved from OSM", n)
+	}
 	// the resolved style travels WITH the build: the viewer renders widths,
 	// opacities and floors from this manifest instead of duplicating the
 	// table in JavaScript, so config edits land without touching the UI.
@@ -767,6 +905,7 @@ func layout(in layoutIn, logf func(string, ...any)) error {
 		}
 	}
 	step("emit", 95)
+	stages.AttributeWays(segs, append(append([]stages.Path{}, in.rail...), in.bus...), in.tracks)
 	if err := writeSegments(o, segs, frame, logf); err != nil {
 		return err
 	}
@@ -1137,6 +1276,9 @@ func WriteSegmentsGeoJSON(path string, segs []stages.Segment, frame geo.Frame) e
 			"band_min":    s.BandMin, "band_max": s.BandMax,
 			"len_m": int(s.Line.Len()),
 		}, s.Line, frame); ok {
+			if len(s.Ways) > 0 {
+				f.Props["ways"] = strings.Join(s.Ways, ",")
+			}
 			if len(s.Acts) > 0 {
 				f.Props["acts"] = strings.Join(s.Acts, ";")
 				if idx := actsIndex(s.Routes, len(s.Acts)); idx != "" {
@@ -1397,6 +1539,32 @@ func routeSetOf(routes map[string]gtfs.Route, c mode.Class) map[string]bool {
 // in-window run ≥1 km becomes its own pattern piece, ending at the window
 // edge the way Apple draws a line running off the map. Without this a
 // national feed (Amtrak) chords across the continent as gap bridges.
+// trackMargin is how far past the window track is kept: wider than the
+// pattern clip's 2 km, so a clipped piece's ends still have steel to match.
+const trackMargin = 0.05
+
+// windowWays keeps the ways whose extent comes within trackMargin of the
+// window. The frame is taken before this runs, so geometry is unchanged.
+func windowWays(ways []osm.Way, bbox []float64) []osm.Way {
+	w, s, e, n := bbox[0]-trackMargin, bbox[1]-trackMargin, bbox[2]+trackMargin, bbox[3]+trackMargin
+	out := ways[:0:0]
+	for _, way := range ways {
+		if len(way.Coords) == 0 {
+			continue
+		}
+		minLon, minLat := way.Coords[0].Lon, way.Coords[0].Lat
+		maxLon, maxLat := minLon, minLat
+		for _, ll := range way.Coords[1:] {
+			minLon, maxLon = math.Min(minLon, ll.Lon), math.Max(maxLon, ll.Lon)
+			minLat, maxLat = math.Min(minLat, ll.Lat), math.Max(maxLat, ll.Lat)
+		}
+		if maxLon >= w && minLon <= e && maxLat >= s && minLat <= n {
+			out = append(out, way)
+		}
+	}
+	return out
+}
+
 func clipPatterns(pats []gtfs.Pattern, bbox []float64) []gtfs.Pattern {
 	const margin = 0.02 // ~2 km
 	w, s, e, n := bbox[0]-margin, bbox[1]-margin, bbox[2]+margin, bbox[3]+margin

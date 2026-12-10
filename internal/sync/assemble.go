@@ -10,8 +10,10 @@ package sync
 // feed.sh does exactly the same word-splitting hand-off.
 
 import (
+	"bufio"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -113,6 +115,11 @@ func assembleChart(doc *Obj, cfg registry.Config, key, buildDir, styleDir,
 	}
 	if exportGTFS != "" {
 		argv = append(argv, "--export-gtfs", exportGTFS)
+	}
+	if fc.Stops != "" {
+		if peers := peerZips(cfg, key); len(peers) > 0 {
+			argv = append(argv, "--peer-gtfs", strings.Join(peers, ","))
+		}
 	}
 	// onestop ids ride in from the registry for every zip in the build —
 	// by hand this is chart --onestop (docs/SYNC.md tile contract)
@@ -365,20 +372,28 @@ func clipFC(dst string, srcs []string, bbox []float64) (int, error) {
 		if err != nil {
 			return 0, err
 		}
+		// The geometry is decoded ONCE, as the raw message that goes back
+		// out. An earlier cut of this embedded `feature` beside a second
+		// field also tagged "geometry"; Go resolves that conflict in favour
+		// of the shallower field, so the embedded one stayed nil and every
+		// clipped feature was written with "geometry":null. The extract had
+		// the right ways in it and no shape at all, and the chart reported
+		// "no regular-service rail ways".
 		var fc struct {
-			Features []struct {
-				feature
-				Geometry struct {
-					Type        string          `json:"type"`
-					Coordinates json.RawMessage `json:"coordinates"`
-				} `json:"geometry"`
-			} `json:"features"`
+			Features []feature `json:"features"`
 		}
 		if err := json.Unmarshal(raw, &fc); err != nil {
 			return 0, fmt.Errorf("%s: %w", src, err)
 		}
 		for _, f := range fc.Features {
-			w, s2, e, n, ok := featureBBox(f.Geometry.Type, f.Geometry.Coordinates)
+			var g struct {
+				Type        string          `json:"type"`
+				Coordinates json.RawMessage `json:"coordinates"`
+			}
+			if len(f.Geom) == 0 || json.Unmarshal(f.Geom, &g) != nil {
+				continue
+			}
+			w, s2, e, n, ok := featureBBox(g.Type, g.Coordinates)
 			if !ok || w > bbox[2] || e < bbox[0] || s2 > bbox[3] || n < bbox[1] {
 				continue
 			}
@@ -389,7 +404,7 @@ func clipFC(dst string, srcs []string, bbox []float64) (int, error) {
 				}
 				seen[id] = true
 			}
-			feats = append(feats, f.feature)
+			feats = append(feats, f)
 		}
 	}
 	out := struct {
@@ -433,15 +448,37 @@ func feedPreflight(cfg registry.Config, key, buildDir string,
 	if fc.Rail == "" || len(fc.BBox) != 4 || railCovers(fc.Rail, fc.BBox) {
 		return nil
 	}
-	// Widest first: one source that covers the whole window beats several
-	// that each cover a corner.
+	// A GROUP THIS FEED BELONGS TO FIRST. Its extract covers every member by
+	// construction and carries the same kind of railway, which no other test
+	// here can tell. Ranking by window size instead cut Metro-North's rail
+	// from a national intercity BUS feed — the widest window in the registry
+	// — and the build died with "no regular-service rail ways".
+	//
+	// Failing that, the SMALLEST covering extract: a minimal superset of this
+	// feed's own window is far likelier to be the regional railway it runs on
+	// than some continental network that happens to enclose it.
 	type cand struct {
-		path string
-		area float64
+		path  string
+		area  float64
+		owned bool // an extract belonging to a group this feed is a member of
 	}
+	// Rank first, read after. The ranking keys — window area and group
+	// membership — come from the registry alone, so the candidates can be
+	// ordered before a single file is opened and railCovers (a full read
+	// of each extract) tested in rank order, stopping at the first hit.
+	// The old shape tested coverage on every extract in the registry —
+	// gigabytes of reads to pick the one file the sort would choose
+	// anyway. Feeds iterate in sorted key order and the sort is stable,
+	// so a tie between equally-ranked extracts lands deterministically.
 	var cands []cand
 	seen := map[string]bool{}
-	for _, other := range cfg.Feeds {
+	feedKeys := make([]string, 0, len(cfg.Feeds))
+	for k := range cfg.Feeds {
+		feedKeys = append(feedKeys, k)
+	}
+	sort.Strings(feedKeys)
+	for _, fk := range feedKeys {
+		other := cfg.Feeds[fk]
 		p := other.Rail
 		if p == "" || p == fc.Rail || seen[p] {
 			continue
@@ -449,29 +486,47 @@ func feedPreflight(cfg registry.Config, key, buildDir string,
 		if st, err := os.Stat(p); err != nil || st.Size() == 0 {
 			continue
 		}
-		if !railCovers(p, fc.BBox) {
-			continue
-		}
 		seen[p] = true
-		a := 0.0
+		a := math.Inf(1)
 		if len(other.BBox) == 4 {
 			a = (other.BBox[2] - other.BBox[0]) * (other.BBox[3] - other.BBox[1])
 		}
-		cands = append(cands, cand{p, a})
+		owned := false
+		for _, m := range other.Members {
+			if m == key {
+				owned = true
+				break
+			}
+		}
+		cands = append(cands, cand{p, a, owned})
 	}
-	if len(cands) == 0 {
-		return fmt.Errorf("%s: rail extract at %s does not cover the window and no other extract covers it either", key, fc.Rail)
+	sort.SliceStable(cands, func(i, j int) bool {
+		if cands[i].owned != cands[j].owned {
+			return cands[i].owned
+		}
+		return cands[i].area < cands[j].area
+	})
+	for _, c := range cands {
+		if !railCovers(c.path, fc.BBox) {
+			continue
+		}
+		dst := fc.Rail
+		if !strings.HasPrefix(dst, "build/") {
+			dst = filepath.Join(buildDir, key+"-rail.geojson")
+		}
+		n, err := clipFC(dst, []string{c.path}, fc.BBox)
+		if err != nil {
+			return fmt.Errorf("%s: clipping rail extract: %w", key, err)
+		}
+		logf("%s: cut a rail extract to its window from %s (%d ways) — sync never calls Overpass", key, c.path, n)
+		return nil
 	}
-	sort.Slice(cands, func(i, j int) bool { return cands[i].area > cands[j].area })
-	dst := fc.Rail
-	if !strings.HasPrefix(dst, "build/") {
-		dst = filepath.Join(buildDir, key+"-rail.geojson")
-	}
-	n, err := clipFC(dst, []string{cands[0].path}, fc.BBox)
-	if err != nil {
-		return fmt.Errorf("%s: clipping rail extract: %w", key, err)
-	}
-	logf("%s: cut a rail extract to its window from %s (%d ways) — sync never calls Overpass", key, cands[0].path, n)
+	// Nothing to cut from. The feed keeps the extract it has and draws
+	// what that covers, which is what it did before this step existed —
+	// a partial railroad beats refusing to build. Continental feeds are
+	// the normal case here: Amtrak's and VIA's windows are larger than
+	// any single extract in the registry.
+	logf("%s: window reaches past its rail extract and nothing else covers it — drawing what the extract has", key)
 	return nil
 }
 
@@ -506,16 +561,20 @@ func groupPreflight(cfg registry.Config, key, buildDir string,
 		if len(srcs) == 0 {
 			return fmt.Errorf("%s: rail extract at %s does not cover the window and no member extract exists to merge", key, fc.Rail)
 		}
-		n, err := mergeFC(fc.Rail, srcs)
+		// clipped to the group's window, not merged whole: an overlay's
+		// extract is continental (Amtrak's is the whole US rail network,
+		// ~371k ways), and charting every group against all of it is what
+		// OOM-killed Denver, Boston, San Diego, St. Louis and Toronto
+		n, err := clipFC(fc.Rail, srcs, fc.BBox)
 		if err != nil {
 			return fmt.Errorf("%s: merging rail extracts: %w", key, err)
 		}
-		logf("%s: merged rail extract from %d member extracts (%d ways) — sync never calls Overpass", key, len(srcs), n)
+		logf("%s: merged rail extract from %d member extracts, clipped to its window (%d ways) — sync never calls Overpass", key, len(srcs), n)
 	}
 	if fc.Stops != "" {
 		if st, err := os.Stat(fc.Stops); err != nil || st.Size() == 0 {
 			if srcs := collect(func(m registry.FeedCfg) string { return m.Stops }); len(srcs) > 0 {
-				n, err := mergeFC(fc.Stops, srcs)
+				n, err := clipFC(fc.Stops, srcs, fc.BBox)
 				if err != nil {
 					return fmt.Errorf("%s: merging stops extracts: %w", key, err)
 				}
@@ -527,11 +586,26 @@ func groupPreflight(cfg registry.Config, key, buildDir string,
 	// the group draws only the buses of whichever member's file it names
 	if len(fc.StreetsFrom) > 0 && fc.Streets != "" {
 		if st, err := os.Stat(fc.Streets); err != nil || st.Size() == 0 {
-			n, err := mergeFC(fc.Streets, fc.StreetsFrom)
-			if err != nil {
-				return fmt.Errorf("%s: merging streets: %w", key, err)
+			// a missing source costs that member its buses, not the whole
+			// group its map: a standalone feed with no streets builds
+			// rail-only, and so does this part of a group. Failing here
+			// took Chicago's CTA, Metra and South Shore off the map over
+			// one never-cut extract for Metra, which runs no buses.
+			var have []string
+			for _, p := range fc.StreetsFrom {
+				if st, err := os.Stat(p); err != nil || st.Size() == 0 {
+					logf("%s: streets source missing at %s — its buses are left out", key, p)
+					continue
+				}
+				have = append(have, p)
 			}
-			logf("%s: merged streets from %v (%d ways)", key, fc.StreetsFrom, n)
+			if len(have) > 0 {
+				n, err := mergeFC(fc.Streets, have)
+				if err != nil {
+					return fmt.Errorf("%s: merging streets: %w", key, err)
+				}
+				logf("%s: merged streets from %v (%d ways)", key, have, n)
+			}
 		}
 	}
 	return nil
@@ -548,19 +622,22 @@ func railCovers(path string, bbox []float64) bool {
 	if len(bbox) != 4 {
 		return true
 	}
-	raw, err := os.ReadFile(path)
+	// Streamed, one feature at a time: this is a boolean predicate over a
+	// file that can be hundreds of MB, and the whole-collection Unmarshal
+	// it replaces held file + decoded copy live at once — per candidate,
+	// inside feedPreflight's scan. Any malformed input answers false,
+	// exactly as the Unmarshal did.
+	f, err := os.Open(path)
 	if err != nil {
 		return false
 	}
-	var fc struct {
-		Features []struct {
-			Geometry struct {
-				Type        string          `json:"type"`
-				Coordinates json.RawMessage `json:"coordinates"`
-			} `json:"geometry"`
-		} `json:"features"`
+	defer f.Close()
+	dec := json.NewDecoder(bufio.NewReaderSize(f, 1<<20))
+	t, err := dec.Token()
+	if err != nil {
+		return false
 	}
-	if json.Unmarshal(raw, &fc) != nil {
+	if d, ok := t.(json.Delim); !ok || d != '{' {
 		return false
 	}
 	w, s := math.Inf(1), math.Inf(1)
@@ -571,27 +648,121 @@ func railCovers(path string, bbox []float64) bool {
 		s = math.Min(s, c[1])
 		n = math.Max(n, c[1])
 	}
-	for _, f := range fc.Features {
-		switch f.Geometry.Type {
-		case "LineString":
-			var pts [][2]float64
-			if json.Unmarshal(f.Geometry.Coordinates, &pts) != nil {
-				continue
+	for dec.More() {
+		kt, err := dec.Token()
+		if err != nil {
+			return false
+		}
+		key, _ := kt.(string)
+		if key != "features" {
+			var skip json.RawMessage
+			if dec.Decode(&skip) != nil {
+				return false
 			}
-			for _, c := range pts {
-				take(c)
+			continue
+		}
+		at, err := dec.Token()
+		if err != nil {
+			return false
+		}
+		if d, ok := at.(json.Delim); !ok || d != '[' {
+			return false
+		}
+		for dec.More() {
+			var ft struct {
+				Geometry struct {
+					Type        string          `json:"type"`
+					Coordinates json.RawMessage `json:"coordinates"`
+				} `json:"geometry"`
 			}
-		case "MultiLineString":
-			var parts [][][2]float64
-			if json.Unmarshal(f.Geometry.Coordinates, &parts) != nil {
-				continue
+			if dec.Decode(&ft) != nil {
+				return false
 			}
-			for _, pts := range parts {
+			switch ft.Geometry.Type {
+			case "LineString":
+				var pts [][2]float64
+				if json.Unmarshal(ft.Geometry.Coordinates, &pts) != nil {
+					continue
+				}
 				for _, c := range pts {
 					take(c)
 				}
+			case "MultiLineString":
+				var parts [][][2]float64
+				if json.Unmarshal(ft.Geometry.Coordinates, &parts) != nil {
+					continue
+				}
+				for _, pts := range parts {
+					for _, c := range pts {
+						take(c)
+					}
+				}
 			}
 		}
+		if _, err := dec.Token(); err != nil { // closing ]
+			return false
+		}
+	}
+	if _, err := dec.Token(); err != nil { // closing }
+		return false
+	}
+	if _, err := dec.Token(); err != io.EOF { // trailing garbage failed Unmarshal too
+		return false
 	}
 	return w-0.05 <= bbox[0] && s-0.05 <= bbox[1] && e+0.05 >= bbox[2] && n+0.05 >= bbox[3]
+}
+
+// maxPeers bounds how many neighbours a build reads stops from: a
+// national feed overlaps every city in the registry.
+const maxPeers = 48
+
+// peerZips lists the primary zip of every other feed whose window
+// overlaps this one's, nearest first. Chart reads only their stops.txt,
+// as a second opinion on where a shared bus stop stands.
+func peerZips(cfg registry.Config, key string) []string {
+	fc := cfg.Feeds[key]
+	if len(fc.BBox) != 4 {
+		return nil
+	}
+	own := map[string]bool{}
+	for _, p := range strings.Split(fc.GTFS, ",") {
+		own[strings.TrimSpace(p)] = true
+	}
+	mid := func(b []float64) (float64, float64) { return (b[0] + b[2]) / 2, (b[1] + b[3]) / 2 }
+	x0, y0 := mid(fc.BBox)
+	type peer struct {
+		zip  string
+		dist float64
+	}
+	var peers []peer
+	seen := map[string]bool{}
+	for k, o := range cfg.Feeds {
+		zip := o.PrimaryGTFS()
+		if k == key || len(o.Members) > 0 || len(o.BBox) != 4 || zip == "" || own[zip] || seen[zip] {
+			continue
+		}
+		if o.BBox[0] > fc.BBox[2] || o.BBox[2] < fc.BBox[0] || o.BBox[1] > fc.BBox[3] || o.BBox[3] < fc.BBox[1] {
+			continue
+		}
+		if st, err := os.Stat(zip); err != nil || st.Size() == 0 {
+			continue
+		}
+		seen[zip] = true
+		x, y := mid(o.BBox)
+		peers = append(peers, peer{zip, math.Hypot(x-x0, y-y0)})
+	}
+	sort.Slice(peers, func(i, j int) bool {
+		if peers[i].dist != peers[j].dist {
+			return peers[i].dist < peers[j].dist
+		}
+		return peers[i].zip < peers[j].zip
+	})
+	if len(peers) > maxPeers {
+		peers = peers[:maxPeers]
+	}
+	out := make([]string, len(peers))
+	for i, p := range peers {
+		out[i] = p.zip
+	}
+	return out
 }

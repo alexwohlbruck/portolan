@@ -130,6 +130,11 @@ type Config struct {
 	RouteTypes map[string]int `json:"route_types,omitempty"`
 	// Hiddens: routes/agencies dropped from the build (Entity.Hidden).
 	Hiddens map[string]bool `json:"hiddens,omitempty"`
+	// Directions: direction_id → the name on the sign, keyed like Colors.
+	// Nested rather than flattened into one key because direction_id is a
+	// second dimension, not part of the subject's identity, and a route id
+	// may itself contain the ':' any flat separator would have to survive.
+	Directions map[string]map[string]string `json:"directions,omitempty"`
 	// BulletOrder: one of the Bullets* policies above. Empty inherits
 	// (default BulletsColor).
 	BulletOrder string `json:"bullet_order,omitempty"`
@@ -148,6 +153,15 @@ type Config struct {
 	// inherits (default on); a feed whose detection misfires can switch
 	// it off and keep the legacy density heuristics everywhere.
 	Yards *bool `json:"yards,omitempty"`
+	// Fares: the tariff to publish for a feed that ships none. Nil
+	// inherits; a later layer that sets it replaces the block WHOLE
+	// rather than field by field, because half a tariff — a price with
+	// someone else's transfer window — is not a tariff. See style.Fares.
+	Fares *Fares `json:"fares,omitempty"`
+	// Transfers: which stations connect, and which only look as though
+	// they do. Nil inherits; a later layer replaces the block whole, for
+	// the same reason Fares does. See style.Transfers.
+	Transfers *Transfers `json:"transfers,omitempty"`
 }
 
 // defaults are the shipped behaviour: change these and every city moves.
@@ -200,6 +214,8 @@ type Set struct {
 	RouteTypes map[string]int `json:"route_types,omitempty"`
 	// Hiddens: routes/agencies dropped from the build (Entity.Hidden).
 	Hiddens map[string]bool `json:"hiddens,omitempty"`
+	// Directions: resolved direction_id → sign name, keyed like Colors.
+	Directions map[string]map[string]string `json:"directions,omitempty"`
 	// BulletOrder: resolved Bullets* policy, never empty.
 	BulletOrder string `json:"bullet_order"`
 	// Caterpillars: resolved on/off for inline route bullets.
@@ -208,6 +224,12 @@ type Set struct {
 	OSMStopNames bool `json:"osm_stop_names"`
 	// Yards: resolved on/off for yard-region detection.
 	Yards bool `json:"yards"`
+	// Fares: the resolved tariff, or nil where no layer supplied one and
+	// the feed's own fare data (if any) stands unaltered.
+	Fares *Fares `json:"fares,omitempty"`
+	// Transfers: the resolved transfer curation, or nil where the feed's
+	// own transfers.txt stands unaltered.
+	Transfers *Transfers `json:"transfers,omitempty"`
 
 	// lookup tables for overrides, lowercased; built by New.
 	byAgency map[string]string
@@ -229,6 +251,8 @@ type Set struct {
 	rtRoute  map[string]int
 	hAgency2 map[string]bool
 	hRoute2  map[string]bool
+	dAgency  map[string]map[string]string
+	dRoute   map[string]map[string]string
 }
 
 // New resolves configs in precedence order — later ones win field by field.
@@ -251,7 +275,8 @@ func New(layers ...Config) *Set {
 		tAgency: map[string]string{}, tRoute: map[string]string{},
 		gAgency: map[string]string{}, gRoute: map[string]string{},
 		rtAgency: map[string]int{}, rtRoute: map[string]int{},
-		hAgency2: map[string]bool{}, hRoute2: map[string]bool{}}
+		hAgency2: map[string]bool{}, hRoute2: map[string]bool{},
+		dAgency: map[string]map[string]string{}, dRoute: map[string]map[string]string{}}
 	for name, d := range defaults {
 		merged := d
 		for _, l := range layers {
@@ -291,6 +316,21 @@ func New(layers ...Config) *Set {
 		for k, v := range l.TrunkGroups {
 			s.TrunkGroups[k] = v
 		}
+		for k, v := range l.Directions {
+			if s.Directions == nil {
+				s.Directions = map[string]map[string]string{}
+			}
+			// merge per direction_id: a city naming only direction 0 keeps
+			// whatever the global document said about direction 1
+			cur := s.Directions[k]
+			if cur == nil {
+				cur = map[string]string{}
+				s.Directions[k] = cur
+			}
+			for d, label := range v {
+				cur[d] = label
+			}
+		}
 		for k, v := range l.RouteTypes {
 			if s.RouteTypes == nil {
 				s.RouteTypes = map[string]int{}
@@ -314,6 +354,24 @@ func New(layers ...Config) *Set {
 		}
 		if l.Yards != nil {
 			s.Yards = *l.Yards
+		}
+		if l.Fares != nil {
+			// WHOLE-BLOCK, not field by field. Merging tariffs would let a
+			// city that only states a price inherit the global layer's
+			// transfer window, and quietly charge New York's transfers
+			// under someone else's rules.
+			f := *l.Fares
+			if f.Transfer != nil {
+				t := *f.Transfer
+				f.Transfer = &t
+			}
+			s.Fares = &f
+		}
+		if l.Transfers != nil {
+			t := *l.Transfers
+			t.Allow = append([]TransferRule(nil), t.Allow...)
+			t.Forbid = append([]TransferRule(nil), t.Forbid...)
+			s.Transfers = &t
 		}
 	}
 	for k, v := range s.Colors {
@@ -377,6 +435,24 @@ func New(layers ...Config) *Set {
 			s.gAgency[strings.TrimPrefix(key, "agency:")] = val
 		case strings.HasPrefix(key, "route:"):
 			s.gRoute[strings.TrimPrefix(key, "route:")] = val
+		}
+	}
+	for k, v := range s.Directions {
+		key := strings.ToLower(strings.TrimSpace(k))
+		labels := map[string]string{}
+		for d, label := range v {
+			if label = strings.TrimSpace(label); label != "" {
+				labels[strings.TrimSpace(d)] = label
+			}
+		}
+		if len(labels) == 0 {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(key, "agency:"):
+			s.dAgency[strings.TrimPrefix(key, "agency:")] = labels
+		case strings.HasPrefix(key, "route:"):
+			s.dRoute[strings.TrimPrefix(key, "route:")] = labels
 		}
 	}
 	for k, v := range s.RouteTypes {
@@ -444,6 +520,45 @@ func (s *Set) Class(name string) Resolved {
 		return r
 	}
 	return s.Modes["unknown"]
+}
+
+// Direction is the name on the sign for one direction_id — "Uptown" for
+// the 4 train's direction 0. A route's own naming beats its agency's, so
+// an operator can say Inbound/Outbound once for the whole network and
+// still let one line say something truer.
+//
+// dirID is the GTFS direction_id as its string ("0"/"1"). Reported missing
+// rather than guessed: there is no default worth inventing, and a board
+// showing the wrong compass point is worse than one showing none.
+func (s *Set) Direction(dirID string, routeIDs, agencyIDs []string) (string, bool) {
+	if s == nil {
+		return "", false
+	}
+	dirID = strings.TrimSpace(dirID)
+	if dirID == "" {
+		return "", false
+	}
+	if v, ok := lookupDirection(s.dRoute, routeIDs, dirID); ok {
+		return v, true
+	}
+	return lookupDirection(s.dAgency, agencyIDs, dirID)
+}
+
+func lookupDirection(tbl map[string]map[string]string, ids []string, dirID string) (string, bool) {
+	for _, id := range ids {
+		if id == "" {
+			continue
+		}
+		key := strings.ToLower(strings.TrimSpace(id))
+		for _, k := range []string{key, unprefix(key)} {
+			if labels, ok := tbl[k]; ok {
+				if v, ok := labels[dirID]; ok {
+					return v, true
+				}
+			}
+		}
+	}
+	return "", false
 }
 
 // RouteColor is the color override for a route, if any. Every identifier

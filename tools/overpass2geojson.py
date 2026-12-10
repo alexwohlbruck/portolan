@@ -33,11 +33,35 @@ if "--stops" in sys.argv:
     STOP_TAGS = ("name", "name:en", "alt_name", "short_name", "official_name",
                  "railway", "aerialway", "amenity", "public_transport",
                  "station", "subway", "light_rail", "tram", "train", "monorail",
-                 "funicular", "ferry", "operator", "network", "wikidata", "ref")
+                 "funicular", "ferry", "bus", "trolleybus", "highway",
+                 "operator", "network", "wikidata", "ref")
     data = json.load(sys.stdin)
     feats = []
     for el in data.get("elements", []):
         tags = el.get("tags") or {}
+        # A rail platform mapped as a way is where riders stand, and its
+        # outline says whether a feed's stop is on it. It rides along as a
+        # nameless point carrying the outline: nameless so it never enters
+        # the name match, which would take "Platform 2" for a station.
+        outline = [[p["lon"], p["lat"]] for p in el.get("geometry") or []
+                   if "lon" in p and "lat" in p]
+        if (el.get("type") == "way" and len(outline) >= 2
+                and "platform" in (tags.get("railway"), tags.get("public_transport"))):
+            tram = tags.get("tram") == "yes" or tags.get("light_rail") == "yes"
+            other = (tags.get("bus") == "yes" or tags.get("subway") == "yes"
+                     or tags.get("train") == "yes" or "highway" in tags)
+            feats.append({
+                "type": "Feature",
+                "id": "way/%s" % el["id"],
+                # other_mode: a bus bay or a subway platform. A tram stop on
+                # one is on a platform; a tram stop off every platform is
+                # never moved to one.
+                "properties": {"footprint": outline, "other_mode": other and not tram},
+                "geometry": {"type": "Point", "coordinates": [
+                    sum(p[0] for p in outline) / len(outline),
+                    sum(p[1] for p in outline) / len(outline)]},
+            })
+            continue
         if not tags.get("name"):
             continue  # an unnamed stop can never win a name match
         if "lon" in el and "lat" in el:

@@ -2,9 +2,13 @@ package sync
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"github.com/alexwohlbruck/portolan/internal/registry"
 )
 
 // A feed's bbox is the Overpass window AND the shape clip, so a window
@@ -106,11 +110,13 @@ func TestWidenFeedWindowsIgnoresUnmeasuredAndOutOfScope(t *testing.T) {
 func TestClipFCKeepsOnlyWhatMeetsTheWindow(t *testing.T) {
 	dir := t.TempDir()
 	src := filepath.Join(dir, "src.geojson")
+	// tags included: they are what classifies a way as regular-service rail,
+	// so an extract that keeps geometry and drops properties is still useless
 	write(t, src, `{"type":"FeatureCollection","features":[
-	  {"type":"Feature","id":"inside","geometry":{"type":"LineString","coordinates":[[0.2,0.2],[0.4,0.4]]}},
-	  {"type":"Feature","id":"straddles","geometry":{"type":"LineString","coordinates":[[0.9,0.9],[2.0,2.0]]}},
-	  {"type":"Feature","id":"far","geometry":{"type":"LineString","coordinates":[[5.0,5.0],[6.0,6.0]]}},
-	  {"type":"Feature","id":"inside","geometry":{"type":"LineString","coordinates":[[0.1,0.1],[0.3,0.3]]}}
+	  {"type":"Feature","id":"inside","properties":{"railway":"rail","usage":"main"},"geometry":{"type":"LineString","coordinates":[[0.2,0.2],[0.4,0.4]]}},
+	  {"type":"Feature","id":"straddles","properties":{"railway":"rail"},"geometry":{"type":"LineString","coordinates":[[0.9,0.9],[2.0,2.0]]}},
+	  {"type":"Feature","id":"far","properties":{"railway":"rail"},"geometry":{"type":"LineString","coordinates":[[5.0,5.0],[6.0,6.0]]}},
+	  {"type":"Feature","id":"inside","properties":{"railway":"rail"},"geometry":{"type":"LineString","coordinates":[[0.1,0.1],[0.3,0.3]]}}
 	]}`)
 	dst := filepath.Join(dir, "out.geojson")
 
@@ -125,6 +131,18 @@ func TestClipFCKeepsOnlyWhatMeetsTheWindow(t *testing.T) {
 	}
 	if ids["far"] {
 		t.Error("a feature outside the window was kept")
+	}
+	// AND the geometry must survive. The first cut of clipFC wrote every
+	// feature with "geometry":null — the right ways with no shape — and the
+	// chart reported "no regular-service rail ways". Asserting on ids alone
+	// is what let that reach production.
+	for _, f := range featuresOf(t, dst) {
+		if len(f.Geom) == 0 || string(f.Geom) == "null" {
+			t.Fatalf("feature %v was written with no geometry", f.ID)
+		}
+		if len(f.Props) == 0 || string(f.Props) == "null" {
+			t.Errorf("feature %v lost its properties — the tags are what classify a way", f.ID)
+		}
 	}
 }
 
@@ -261,4 +279,159 @@ func contains(xs []string, want string) bool {
 		}
 	}
 	return false
+}
+
+// Which extract a widened feed borrows from decides whether it builds at all.
+// Ranking by window size cut Metro-North's rail from a national intercity BUS
+// feed — the widest window in the registry — and the build died with "no
+// regular-service rail ways in build/mta-metro-north-rail.geojson".
+func TestFeedPreflightBorrowsFromItsOwnGroup(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	if err := os.MkdirAll("build", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// three extracts, all covering the feed's window
+	rail := func(name string, w, s, e, n float64) string {
+		p := filepath.Join("build", name)
+		write(t, p, `{"type":"FeatureCollection","features":[{"type":"Feature","id":"`+name+`",`+
+			`"geometry":{"type":"LineString","coordinates":[[`+ff(w)+`,`+ff(s)+`],[`+ff(e)+`,`+ff(n)+`]]}}]}`)
+		return p
+	}
+	// pad each past railCovers' 2 KB floor
+	pad := func(p string) {
+		raw, _ := os.ReadFile(p)
+		body := string(raw[:len(raw)-len("]}")])
+		for i := 0; i < 40; i++ {
+			body += `,{"type":"Feature","id":"pad` + ff(float64(i)) + `","geometry":{"type":"LineString","coordinates":[[-80,40],[-79,41]]}}`
+		}
+		write(t, p, body+"]}")
+	}
+	groupRail := rail("nec-rail.geojson", -76, 39, -71, 42)
+	busRail := rail("intercity-bus-rail.geojson", -125, 25, -66, 49)
+	ownRail := rail("mnr-rail.geojson", -74.3, 40.4, -73.6, 41.0) // too small: does not cover
+	for _, p := range []string{groupRail, busRail, ownRail} {
+		pad(p)
+	}
+
+	cfg, _ := loadFixtureCfg(t, `{"feeds":{
+	  "mta-metro-north":{"bbox":[-74.1,40.7,-72.9,41.9],"rail":"`+ownRail+`"},
+	  "northeast-corridor-region":{"bbox":[-76,39,-71,42],"rail":"`+groupRail+`","members":["mta-metro-north"]},
+	  "intercity-bus":{"bbox":[-125,25,-66,49],"rail":"`+busRail+`"}
+	}}`)
+
+	var logged string
+	if err := feedPreflight(cfg, "mta-metro-north", "build", func(f string, a ...any) {
+		logged += fmt.Sprintf(f, a...)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(logged, "nec-rail.geojson") {
+		t.Errorf("borrowed from the wrong extract: %q", logged)
+	}
+	if strings.Contains(logged, "intercity-bus") {
+		t.Error("borrowed from the continental bus network again")
+	}
+}
+
+func loadFixtureCfg(t *testing.T, raw string) (registry.Config, *Obj) {
+	t.Helper()
+	cfg, err := registry.Parse([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc, err := ParseDoc([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cfg, doc
+}
+
+type clippedFeature struct {
+	ID    any             `json:"id"`
+	Props json.RawMessage `json:"properties"`
+	Geom  json.RawMessage `json:"geometry"`
+}
+
+func featuresOf(t *testing.T, path string) []clippedFeature {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fc struct {
+		Features []clippedFeature `json:"features"`
+	}
+	if err := json.Unmarshal(raw, &fc); err != nil {
+		t.Fatal(err)
+	}
+	return fc.Features
+}
+
+// A group merges its members' rail extracts when its own does not cover
+// its window. Amtrak rides along as an overlay with the whole US rail
+// network as its extract, so the merge has to be cut to the group's
+// window, or every group charts against ~371k ways and the big ones are
+// OOM-killed.
+func TestGroupPreflightClipsMergedRailToTheWindow(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	if err := os.MkdirAll("build", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	line := func(id string, w, s, e, n float64) string {
+		return `{"type":"Feature","id":"` + id + `","geometry":{"type":"LineString","coordinates":[[` +
+			ff(w) + `,` + ff(s) + `],[` + ff(e) + `,` + ff(n) + `]]}}`
+	}
+	write(t, "build/cta-rail.geojson", `{"type":"FeatureCollection","features":[`+
+		line("loop", -87.64, 41.87, -87.62, 41.89)+`]}`)
+	write(t, "build/amtrak-rail.geojson", `{"type":"FeatureCollection","features":[`+
+		line("lakeshore", -87.7, 41.8, -87.6, 41.9)+`,`+
+		line("coast-starlight", -122.4, 37.7, -118.2, 34.0)+`]}`)
+
+	cfg, _ := loadFixtureCfg(t, `{"feeds":{
+	  "chicago-cta":{"rail":"build/cta-rail.geojson"},
+	  "amtrak":{"rail":"build/amtrak-rail.geojson"},
+	  "chicago":{"bbox":[-88.7,41.3,-86.2,42.7],"rail":"build/chicago-rail.geojson",
+	    "members":["chicago-cta"],"overlays":["amtrak"]}
+	}}`)
+	if err := groupPreflight(cfg, "chicago", "build", func(string, ...any) {}); err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, f := range featuresOf(t, "build/chicago-rail.geojson") {
+		ids = append(ids, fmt.Sprint(f.ID))
+	}
+	if strings.Join(ids, ",") != "loop,lakeshore" {
+		t.Fatalf("merged rail = %v, want [loop lakeshore]", ids)
+	}
+}
+
+// Metra names a streets extract that was never cut. The chicago group
+// failed preflight over it, and with no group pyramid the whole of
+// Chicago's rail left the map. One missing source costs only its buses.
+func TestGroupPreflightMergesTheStreetsItHas(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	if err := os.MkdirAll("build", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(t, "build/cta-streets.geojson", `{"type":"FeatureCollection","features":[`+
+		`{"type":"Feature","id":"w1","geometry":{"type":"LineString","coordinates":[[-87.63,41.88],[-87.62,41.88]]}}]}`)
+	cfg, _ := loadFixtureCfg(t, `{"feeds":{
+	  "chicago":{"bbox":[-88.7,41.3,-86.2,42.7],"streets":"build/chicago-streets.geojson",
+	    "streets_from":["build/cta-streets.geojson","build/chi-streets.geojson"],"members":[]}
+	}}`)
+	var logged string
+	if err := groupPreflight(cfg, "chicago", "build", func(f string, a ...any) {
+		logged += fmt.Sprintf(f, a...) + "\n"
+	}); err != nil {
+		t.Fatalf("a missing streets source failed the group: %v", err)
+	}
+	if n := len(featuresOf(t, "build/chicago-streets.geojson")); n != 1 {
+		t.Fatalf("merged streets has %d ways, want 1", n)
+	}
+	if !strings.Contains(logged, "build/chi-streets.geojson") {
+		t.Errorf("the missing source went unreported: %q", logged)
+	}
 }

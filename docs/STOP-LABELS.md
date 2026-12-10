@@ -256,17 +256,39 @@ and quietly stop tracking upstream.
 
 **OSM matching** is automatic, and fills in the rest of the world.
 `tools/feed.sh stops <city>` fetches the window's named transit stops
-(`railway=station|halt|tram_stop`, `public_transport=station|stop_position`,
-`aerialway=station`, `amenity=ferry_terminal`) and `internal/pipeline/
-osmstops.go` pairs each drawn station with the one that is really the same
-place. Three signals must agree, because a wrong rename is worse than no
-rename: **proximity** (220 m ceiling, distance still weighted inside it),
-**name** (token-set similarity after folding case, accents, punctuation,
-"Station"/"Estación"/"Bahnhof", and the directional suffixes feeds
-append), and **class** (a light-rail station may not match a bus
-`stop_position` sharing its corner, however similar the names). Matching
-is one-to-one and greedy by score. The extract is opt-in per city, and its
-presence IS the switch — a city with no `stops` path is untouched.
+(`railway=station|halt|tram_stop`, `public_transport=station|stop_position|platform`,
+`highway=bus_stop`, `aerialway=station`, `amenity=ferry_terminal`, with the
+`bus`, `trolleybus`, `ferry` and `highway` tags that say what stops there)
+and `internal/pipeline/osmstops.go` pairs each drawn station — and each bus
+stop, below — with the one that is really the same place. Three signals must agree, because a wrong rename is worse than no
+rename:
+
+- **proximity** — a 250 m ceiling, and the primary tell. Inside 45 m a
+  compatible stop simply IS the stop; past that the name has to start
+  agreeing, on a ramp reaching 0.6 similarity at the ceiling.
+- **name** — IDF-weighted token containment, measured over this city's own
+  names rather than any stopword list, so the words a city repeats weigh
+  nothing whatever language they are in. Tokens pair one-to-one, exact
+  spellings first and abbreviations after, an abbreviation being a token
+  that is a prefix of the other ("wash"/"washington", "4"/"4th") or a
+  contraction of it (same first letter, its letters in order, at least two
+  letters dropped, and past two letters the same last letter:
+  "blvd"/"boulevard", "pkwy"/"parkway", "rd"/"road"). A number abbreviates
+  only its own ordinal: "4" is "4th", never "42nd". An abbreviation
+  pairing is credited the lesser of the two words' weights and counts for
+  less than agreeing outright.
+- **class** — a tram stop may not claim the bus pole beside it. A stop's
+  class comes from its tags (`highway=bus_stop` or `bus=yes` is bus,
+  `ferry=yes` is ferry); a stop position or platform that says nothing
+  about what stops there has no class and matches nothing. `metro`,
+  `regional` and `tram` count as agreement that it is rail, at a ranking
+  penalty, because feeds and OSM disagree about which one a line is and
+  neither is wrong: the Staten Island Railway is `route_type` 2 to the MTA
+  and `station=subway` to OSM. Bus, ferry and aerial stay hard-gated.
+
+Matching is one-to-one and greedy by score. The extract is opt-in per
+city, and its presence IS the switch — a city with no `stops` path is
+untouched.
 
 A match always attaches the OSM object id, emitted as `osm` on the station
 feature and on each of its markers (`"node/5106080553"`), so a consumer
@@ -302,10 +324,129 @@ are what the MTA and Apple print and what fits a label pill; OSM's
 cartography. That is a curation call, so it lives in config.
 
 Match rates are a data-quality signal worth watching: Mexico City 221/225
-stations, Boston 184/198, Charlotte 28/43, NYC 179/566 (NYC's low rate is
-its enormous bus-stop population in the extract diluting nothing — the
-rail stations that matter mostly match; the misses are minor complexes
-OSM models as several nodes with none tagged as the station).
+stations, Boston 184/198, Charlotte 28/43. On the NYC subway 379 of 380
+distinct station names match, the one miss being a station the feed leaves
+unnamed.
+
+A low rate is worth reading before it is explained away. NYC's used to sit
+at 29 misses, and the tempting story — OSM models a big complex as several
+nodes with none tagged as the station — was wrong twice over. Every miss
+was either a name the MTA abbreviates and OSM spells out (no token in
+common, so the name signal read zero) or the Staten Island Railway
+disagreeing with OSM about its own class. Both were matcher bugs, not data
+gaps, and both stations and nodes were sitting metres apart the whole time.
+
+### Bus stops
+
+Buses draw no stations, but their stops are named everywhere a rider
+looks, so every stop a bus pattern calls at (and no other mode does) is
+matched on its own, one GTFS stop to one pole. Proximity proves nothing
+there: a corner has two to eight poles metres apart, each named for a
+different street or block, and matched by distance 5 Av/E 81 St took the
+name of the pole on 80th. So a bus pairing must agree by name on both
+sides — at least 85% of each name's weight pairs with the other, every
+word counted including repeats — and no word may be left over on both
+sides at once, which is a different street ("147 Av" is not "147th
+Street"; OSM adding "South" is detail). An abbreviation may only expand to
+a spelling the city's OSM names commonly use, so "st" reads as "street"
+and not as one pole's "Sreet". A pole may name several stops (the feed
+files both directions of a corner, OSM often one pole), and an unmatched
+direction takes its same-named sibling's name within 150 m, but the OSM
+id stays one-to-one.
+
+Measured against the NYC-region extract: MTA Bus 1,934 of 2,754 stops
+renamed, MTA NYCT 3,892 of 4,575, NJ Transit 2,746 of 9,240, with every
+rename the same street once USPS abbreviations are expanded. The rail
+renames of eleven cities are unchanged.
+
+### Where the names go
+
+The map labels were the only place an OSM name ever reached. The
+corrected GTFS export now carries it: once stations and bus stops are
+named, `fixExportStops` rewrites each exported zip's stops.txt: `stop_name`
+for every stop whose station took its OSM name, and `stop_lat`/`stop_lon`
+for every bus stop placed on its OSM pole. Barrelman imports those zips
+and rebuilds MOTIS from them, so trip itineraries, departure boards,
+route stop lists, Ask and offline timetables name a stop exactly as the
+map does, and send riders to the pole rather than to where the feed
+filed it. A station that kept its feed name changes nothing.
+
+Which pole is a bus stop's (`polePositions`):
+
+- the pole whose `ref` is the stop's `stop_code`, within the 250 m match
+  radius. Past 45 m the names must also agree, because a pole left behind
+  when the agency moved a stop keeps the code and the old cross street
+  (RTD's 20522 is at Larimer & 21st; OSM's pole is still at 20th).
+- or the pole the name matcher paired, when its `ref` doesn't name another
+  stop and OSM maps at least as many poles of that name nearby as the
+  feed files stops. One pole for both directions of a corner can't say
+  which side either stop is on, so neither moves.
+
+Whether the stop moves there:
+
+- **The pole is on this direction's kerb.** `stopSides` reads each stop's
+  side of the street off the shapes of the patterns that call there, and
+  the pole must stand 3 to 25 m right of travel. A stop with no shape in
+  reach, with patterns passing both ways, or on a shape that doubles back
+  past it has no side and stays put.
+- **The pole is within 25 m along the street.** Farther, the feed is the
+  better guess: agencies move stops across an intersection and the old
+  pole stays mapped with its code.
+- **Unless a neighbour says otherwise.** `--peer-gtfs` lists other
+  operators' feeds, of which only `stops.txt` is read; `sync` passes
+  every registry feed whose window overlaps. A coded pole past 25 m is
+  taken when a peer files the same `stop_code` within 15 m of it, name
+  or no name. When
+  peers put three or more of a feed's far stops on their poles and none
+  where the feed has them, the feed is taken to misplace stops and its
+  other coded, name-agreeing poles are believed as well.
+
+Tram stops are placed by `platformPositions`, on a different footing. A
+platform is a structure traced from imagery, so a stop 40 m from the
+nearest one is misfiled, where a bus stop 40 m from a pole may only be
+newer than the pole. The stops extract carries each platform way's
+outline as a nameless point with a `footprint`, nameless so it never
+enters the name match. A tram stop moves when it is more than 10 m from
+every outline (bus bays and subway platforms count as being on one), and
+exactly one tram platform within 45 m lies within 15 m of the stop's own
+path, or one is at least twice as near as the next. It lands 10 m inside
+that platform's nearest end, not at its centre: the feed's end of the
+platform is the better guess at which entrance it meant.
+
+On four cities' tram and light rail stops:
+
+| | stops | already on a platform | moved |
+|---|---|---|---|
+| TriMet | 234 | 228 | 0 |
+| RTD | 95 | 84 | 2 |
+| Charlotte | 50 | 33 | 7 |
+| SEPTA | 559 | 136 | 8 |
+
+All 17 moves were checked against satellite imagery; none lands off a
+visible platform. SEPTA's low share on a platform is street trolley stops
+at the kerb, which have no platform and do not move. Metro and regional
+rail stops stay where the feed put them: unmeasured, and a station there
+is entrances and mezzanines more than a point.
+
+These rules are measured, not assumed. Scored against 75 minutes of
+GTFS-realtime vehicle positions (New York, Denver, Philadelphia), over
+stops moved 10 m or more:
+
+| | stops scored | onto the wrong side | off the wrong side | closer to where buses stop | farther |
+|---|---|---|---|---|---|
+| every matched pole | 399 | 42 | 9 | 46 | 72 |
+| the rules above | 247 | 6 | 5 | 32 | 30 |
+
+Feeds' own stops are on the wrong side almost never: 39 of 33,061 with a
+shape in reach sit left of travel, and live buses call most of those
+correct (left-hand stops on one-way streets, centre platforms). So
+nothing moves a stop to the kerb on geometry alone. Where the feed and
+the pole differ by under 25 m neither is reliably better, and the pole
+is taken because it is what the rider sees mapped.
+
+What moves: RTD 2,653 of 7,313 bus stops (median 4 m), MTA Bus 1,251 of
+2,754, SEPTA 259 of 12,958, TriMet 1,995 of 5,710. Via's Boulder HOP
+moves 36 of 148, six of them past 25 m, including Folsom & Goss.
 
 **Transitland onestop ids are reachable but not wired.** `GET /stops?
 feed_onestop_id=…` returns `onestop_id` alongside the feed's own

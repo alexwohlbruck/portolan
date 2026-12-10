@@ -20,6 +20,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -44,7 +45,12 @@ type RunOpts struct {
 	StyleDir   string
 	Jobs       int    // ≤0 means DefaultJobs()
 	Portolan   string // chart child binary; "" = os.Executable()
-	Log        func(format string, a ...any)
+	// TileHook is a shell command run on each new pyramid before it is
+	// published, with PORTOLAN_FEED, PORTOLAN_TILES (the new pyramid) and
+	// PORTOLAN_LIVE (the one it replaces) set. A failing hook is reported
+	// and the pyramid published as the hook left it.
+	TileHook string
+	Log      func(format string, a ...any)
 }
 
 // DefaultJobs is deliberately modest: chart holds a whole region in
@@ -76,6 +82,7 @@ type RunResult struct {
 	GroupsRewritten bool
 	Tiles           TileTally
 	Exported        []string // "<feedkey>.zip" names present under ExportDir, flat
+	Undrawn         []string // feeds with GTFS on disk that the index leaves off the map
 	Errors          []string
 }
 
@@ -204,6 +211,7 @@ func Run(plan *Plan, o RunOpts) (*RunResult, error) {
 		mu.Unlock()
 		logf("%s: %s: %v", key, what, err)
 	}
+	hashes := &hashCache{}
 
 	runTask := func(t task) {
 		exportDir := o.ExportDir
@@ -226,7 +234,7 @@ func Run(plan *Plan, o RunOpts) (*RunResult, error) {
 			oops(t.key, "assemble", err)
 			return
 		}
-		fp, err := fingerprintBuild(spec)
+		fp, err := fingerprintBuild(spec, hashes)
 		if err != nil {
 			oops(t.key, "fingerprint", err)
 			return
@@ -237,8 +245,8 @@ func Run(plan *Plan, o RunOpts) (*RunResult, error) {
 		mu.Unlock()
 		if row.Built == fp && row.Tiled == fp &&
 			(exportDir == "" || row.Exported == fp) &&
-			exists(spec.Out) && exists(filepath.Join(tileDir, "tiles.json")) &&
-			exists(filepath.Join(tileDir, "style.json")) {
+			exists(spec.Out) && (row.Undrawn || exists(filepath.Join(tileDir, "tiles.json")) &&
+			exists(filepath.Join(tileDir, "style.json"))) {
 			logf("%s: clean (built, tiled%s) — skipped", t.key,
 				map[bool]string{true: ", exported", false: ""}[exportDir != ""])
 			return
@@ -246,9 +254,13 @@ func Run(plan *Plan, o RunOpts) (*RunResult, error) {
 
 		logf("%s: chart (%s)", t.key, t.kind)
 		cmd := exec.Command(o.Portolan, append([]string{"chart"}, spec.Argv...)...)
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			oops(t.key, "build", fmt.Errorf("%v — %s", err, lastLine(out)))
+		// Only the last line is ever reported, so keep a bounded tail: a
+		// chatty multi-hour chart child used to have its entire output
+		// buffered in this process for the length of the build.
+		tail := &tailBuffer{}
+		cmd.Stdout, cmd.Stderr = tail, tail
+		if err := cmd.Run(); err != nil {
+			oops(t.key, "build", fmt.Errorf("%v — %s", err, lastLine(tail.bytes())))
 			return
 		}
 		mu.Lock()
@@ -298,20 +310,53 @@ func Run(plan *Plan, o RunOpts) (*RunResult, error) {
 			}
 		}
 
-		stats, err := tiles.Build(tiles.Opts{Build: spec.Out, Out: tileDir, Name: t.key})
+		// The pyramid is built beside the live one and swapped in whole,
+		// so the map keeps serving the old tiles until the new are done.
+		next := filepath.Join(o.TilesDir, stagingPrefix+t.key)
+		if err := os.RemoveAll(next); err != nil {
+			oops(t.key, "tiles", err)
+			return
+		}
+		stats, err := tiles.Build(tiles.Opts{Build: spec.Out, Out: next, Prev: tileDir, Name: t.key})
+		if errors.Is(err, tiles.ErrNoLines) {
+			os.RemoveAll(next)
+			if err := os.RemoveAll(tileDir); err != nil {
+				oops(t.key, "removing pyramid", err)
+				return
+			}
+			mu.Lock()
+			row = st.Feeds[t.key]
+			row.Tiled, row.Undrawn = fp, true
+			st.Feeds[t.key] = row
+			saveState()
+			mu.Unlock()
+			logf("%s: draws no lines — no pyramid", t.key)
+			return
+		}
 		if err != nil {
+			os.RemoveAll(next)
 			oops(t.key, "tiles", err)
 			return
 		}
 		// the resolved style manifest rides into the pyramid: the tile
 		// consumer fetches <feed>/style.json (docs/SYNC.md tile contract)
 		sty, err := os.ReadFile(spec.Out + ".style.json")
+		if err == nil {
+			err = atomicWrite(filepath.Join(next, "style.json"), sty)
+		}
 		if err != nil {
+			os.RemoveAll(next)
 			oops(t.key, "style manifest", err)
 			return
 		}
-		if err := atomicWrite(filepath.Join(tileDir, "style.json"), sty); err != nil {
-			oops(t.key, "style manifest", err)
+		if o.TileHook != "" {
+			if err := runTileHook(o.TileHook, t.key, next, tileDir); err != nil {
+				oops(t.key, "tile hook", err)
+			}
+		}
+		if err := publish(next, tileDir); err != nil {
+			os.RemoveAll(next)
+			oops(t.key, "publishing pyramid", err)
 			return
 		}
 		mu.Lock()
@@ -319,7 +364,7 @@ func Run(plan *Plan, o RunOpts) (*RunResult, error) {
 		res.Tiles.Unchanged += stats.Unchanged
 		res.Tiles.Removed += stats.Removed
 		row = st.Feeds[t.key]
-		row.Tiled = fp
+		row.Tiled, row.Undrawn = fp, false
 		st.Feeds[t.key] = row
 		saveState()
 		mu.Unlock()
@@ -374,6 +419,14 @@ func Run(plan *Plan, o RunOpts) (*RunResult, error) {
 		return nil, fmt.Errorf("writing index.json: %w", err)
 	}
 	logf("index.json: %d feeds", len(idx))
+	// Said every run, not only when this run broke something: a feed can
+	// leave the map through a build that failed weeks ago, and the run
+	// that notices is whichever comes next.
+	res.Undrawn = tiles.Undrawn(finalCfg, idx, hasGTFS)
+	if len(res.Undrawn) > 0 {
+		logf("undrawn: %d feeds have GTFS but are on no map: %s",
+			len(res.Undrawn), strings.Join(res.Undrawn, " "))
+	}
 	if len(plan.Widened) > 0 {
 		logf("windows widened to cover their own shapes: %s", strings.Join(plan.Widened, " "))
 	}
@@ -400,11 +453,11 @@ func Run(plan *Plan, o RunOpts) (*RunResult, error) {
 // windows and the style layering) plus every input zip's content hash.
 // Style documents and extracts are deliberately OUTSIDE it — the
 // manifest covers the feed only, by design (docs/SYNC.md).
-func fingerprintBuild(spec *buildSpec) (string, error) {
+func fingerprintBuild(spec *buildSpec, hc *hashCache) (string, error) {
 	h := sha256.New()
 	fmt.Fprintf(h, "%s\x00", strings.Join(spec.Argv, "\x00"))
 	for _, z := range spec.Zips {
-		c, err := ContentHash(z)
+		c, err := hc.get(z)
 		if err != nil {
 			return "", err
 		}
@@ -413,9 +466,63 @@ func fingerprintBuild(spec *buildSpec) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
+// hashCache memoizes ContentHash per zip for one Run: an overlay like
+// amtrak.zip is named by twenty-odd builds, and each used to pay a full
+// decompress-and-hash for the same unchanged file. Run-scoped, so a zip
+// swapped between runs is still re-read.
+type hashCache struct {
+	mu gosync.Mutex
+	m  map[string]string
+}
+
+func (c *hashCache) get(z string) (string, error) {
+	c.mu.Lock()
+	if v, ok := c.m[z]; ok {
+		c.mu.Unlock()
+		return v, nil
+	}
+	c.mu.Unlock()
+	v, err := ContentHash(z)
+	if err != nil {
+		return "", err
+	}
+	c.mu.Lock()
+	if c.m == nil {
+		c.m = map[string]string{}
+	}
+	c.m[z] = v
+	c.mu.Unlock()
+	return v, nil
+}
+
 func exists(path string) bool {
 	st, err := os.Stat(path)
 	return err == nil && st.Size() > 0
+}
+
+// tailBuffer keeps the last 64 KB written — plenty for lastLine's 200
+// chars, bounded no matter how chatty the child is. Writes come from the
+// child's stdout and stderr pipes concurrently, so it locks.
+type tailBuffer struct {
+	mu  gosync.Mutex
+	buf []byte
+}
+
+func (t *tailBuffer) Write(p []byte) (int, error) {
+	const keep = 64 << 10
+	t.mu.Lock()
+	t.buf = append(t.buf, p...)
+	if len(t.buf) > keep {
+		t.buf = append(t.buf[:0], t.buf[len(t.buf)-keep:]...)
+	}
+	t.mu.Unlock()
+	return len(p), nil
+}
+
+func (t *tailBuffer) bytes() []byte {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.buf
 }
 
 func lastLine(out []byte) string {
@@ -474,4 +581,20 @@ func jsonMarshal(v any) ([]byte, error) {
 		return nil, err
 	}
 	return append(raw, '\n'), nil
+}
+
+// hasGTFS: every zip a feed names is on disk and non-empty — the same
+// test assemble applies before it will build the feed at all.
+func hasGTFS(fc registry.FeedCfg) bool {
+	found := false
+	for _, part := range strings.Split(fc.GTFS, ",") {
+		if part = strings.TrimSpace(part); part == "" {
+			continue
+		}
+		if st, err := os.Stat(part); err != nil || st.Size() == 0 {
+			return false
+		}
+		found = true
+	}
+	return found
 }

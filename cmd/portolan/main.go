@@ -295,7 +295,7 @@ type chartFlags struct {
 	out, format, band                     string
 	styleDir, city, stylePath, lineAgency string
 	scenario                              string
-	exportGTFS                            string
+	exportGTFS, peerGTFS                  string
 	onestop                               string
 	set                                   string
 	allowUnmatched                        bool
@@ -322,7 +322,7 @@ valid --corridors input.
 --gtfs may be omitted with --rail, which dumps the bundled track strands
 and stops: a quick check that an OSM extract is usable, with no map.`,
 	groups: []flagGroup{
-		{"inputs", []string{"gtfs", "rail", "corridors", "corridor-nodes", "streets", "stops"}},
+		{"inputs", []string{"gtfs", "rail", "corridors", "corridor-nodes", "streets", "stops", "peer-gtfs"}},
 		{"window and projection", []string{"bbox", "exclude-bbox", "anchor"}},
 		{"output", []string{"out", "format", "band", "export-gtfs", "onestop", "set", "allow-unmatched", "max-off-shape"}},
 		{"curation", []string{"style-dir", "feed", "style", "line-agencies"}},
@@ -355,6 +355,7 @@ and stops: a quick check that an OSM extract is usable, with no map.`,
 		fs.StringVar(&c.stylePath, "style", "", "one pre-merged curation document (overrides --style-dir)")
 		fs.StringVar(&c.lineAgency, "line-agencies", "", "comma list: regional agencies keeping per-line colours")
 		fs.StringVar(&c.scenario, "scenario", "", "build one service scenario (see `portolan scenarios`)")
+		fs.StringVar(&c.peerGTFS, "peer-gtfs", "", "neighbouring feeds' zips, comma-separated — a second opinion on where shared bus stops stand")
 		fs.StringVar(&c.exportGTFS, "export-gtfs", "", "directory: write the source feeds back out with matched shapes.txt")
 		fs.StringVar(&c.onestop, "onestop", "", "onestop id per source zip, by basename: key=f-…[,key=f-…] — stations carry gtfs_ids")
 		fs.StringVar(&c.set, "set", "", "tuning overrides: key=val[,key=val] over the defaults (keys as in the atlas tuning panel, e.g. join_tol=120)")
@@ -538,7 +539,7 @@ func runChart(c *chartFlags) {
 	die(pipeline.Chart(pipeline.ChartOpts{
 		GTFS: c.gtfs, Rail: c.rail, Streets: c.streets, Stops: c.stops, BBox: bbox, Exclude: exclude,
 		Corridors: c.corridors, CorridorNodes: c.corridorNodes, Anchor: anchorLL,
-		LineAgencies: las, Scenario: c.scenario, Style: sty, ExportGTFS: c.exportGTFS, Onestop: onestop, AllowUnmatched: c.allowUnmatched, MaxOffShape: c.maxOffShape,
+		LineAgencies: las, Scenario: c.scenario, Style: sty, ExportGTFS: c.exportGTFS, PeerGTFS: c.peerGTFS, Onestop: onestop, AllowUnmatched: c.allowUnmatched, MaxOffShape: c.maxOffShape,
 		Out: out, Format: c.format, Band: bandPtr, Dials: &d,
 	}, func(f string, a ...any) { fmt.Fprintf(os.Stderr, f+"\n", a...) }))
 }
@@ -774,7 +775,7 @@ bullets at z12, matching the viewer's own symbol floors. A tiles.json
 
 type syncFlags struct {
 	config, data, build, tiles, exportGTFS string
-	state, styleDir, feeds                 string
+	state, styleDir, feeds, tileHook       string
 	jobs                                   int
 	dryRun, jsonOut                        bool
 }
@@ -803,7 +804,7 @@ hash is the identity that matters (docs/SYNC.md).`,
 	groups: []flagGroup{
 		{"inputs", []string{"config", "data", "feeds"}},
 		{"outputs", []string{"build", "tiles", "export-gtfs", "state", "style-dir"}},
-		{"run", []string{"jobs", "dry-run", "json"}},
+		{"run", []string{"jobs", "tile-hook", "dry-run", "json"}},
 	},
 	example: []string{
 		"portolan sync check --config portolan.json --dry-run",
@@ -820,6 +821,7 @@ hash is the identity that matters (docs/SYNC.md).`,
 		fs.StringVar(&s.state, "state", "", "state manifest (default <build>/sync-state.json)")
 		fs.StringVar(&s.styleDir, "style-dir", style.DefaultDir, "curation directory")
 		fs.StringVar(&s.feeds, "feeds", "", "comma list of feed keys (patch only)")
+		fs.StringVar(&s.tileHook, "tile-hook", "", "shell command run on each new pyramid before it goes live; PORTOLAN_FEED, PORTOLAN_TILES, PORTOLAN_LIVE set")
 		fs.IntVar(&s.jobs, "jobs", sync.DefaultJobs(), "parallel feed builds (chart is memory-heavy; the default is deliberately modest)")
 		fs.BoolVar(&s.dryRun, "dry-run", false, "plan only: print what would happen, change nothing")
 		fs.BoolVar(&s.jsonOut, "json", false, "final stdout line is RESULT {…} for a supervising process")
@@ -886,6 +888,7 @@ type resultLine struct {
 	Tiles           sync.TileTally `json:"tiles"`
 	Exported        []string       `json:"exported"`
 	Skipped         []string       `json:"skipped"`
+	Undrawn         []string       `json:"undrawn"`
 	Errors          []string       `json:"errors"`
 }
 
@@ -907,6 +910,9 @@ func emitResult(sf *syncFlags, rl resultLine) {
 	}
 	if rl.Skipped == nil {
 		rl.Skipped = []string{}
+	}
+	if rl.Undrawn == nil {
+		rl.Undrawn = []string{}
 	}
 	if rl.Errors == nil {
 		rl.Errors = []string{}
@@ -1020,7 +1026,7 @@ func execSync(sf *syncFlags, changed []string, global bool) resultLine {
 	res, err := sync.Run(plan, sync.RunOpts{
 		ConfigPath: sf.config, StatePath: sf.state,
 		BuildDir: sf.build, TilesDir: sf.tiles, ExportDir: sf.exportGTFS,
-		StyleDir: sf.styleDir, Jobs: sf.jobs, Portolan: exe,
+		StyleDir: sf.styleDir, Jobs: sf.jobs, Portolan: exe, TileHook: sf.tileHook,
 		Log: func(f string, a ...any) { fmt.Printf(f+"\n", a...) },
 	})
 	die(err)
@@ -1029,7 +1035,8 @@ func execSync(sf *syncFlags, changed []string, global bool) resultLine {
 		len(res.Exported), len(res.Errors))
 	return resultLine{Changed: res.Changed, Affected: res.Affected,
 		Rebuilt: res.Rebuilt, GroupsRewritten: res.GroupsRewritten,
-		Tiles: res.Tiles, Exported: res.Exported, Skipped: skipped, Errors: res.Errors}
+		Tiles: res.Tiles, Exported: res.Exported, Skipped: skipped, Undrawn: res.Undrawn,
+		Errors: res.Errors}
 }
 
 // printPlan: the derivation the way groups.py reports it, then the
