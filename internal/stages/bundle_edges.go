@@ -615,6 +615,9 @@ func mergeOnePair(net *Network, st *bundleState) bool {
 						if float64(run)*ds < mergeRun {
 							return false
 						}
+						if run < len(samples) && forksAway(lb, samples, 0, run-1, ds) {
+							return false
+						}
 						if !lvlOK(net, a, b, la, lb, samples, 0, run-1) {
 							return false
 						}
@@ -627,6 +630,9 @@ func mergeOnePair(net *Network, st *bundleState) bool {
 						run++
 					}
 					if float64(run)*ds < mergeRun {
+						return false
+					}
+					if run < len(samples) && forksAway(lb, samples, len(samples)-1, len(samples)-run, ds) {
 						return false
 					}
 					if !lvlOK(net, a, b, la, lb, samples, len(samples)-run, len(samples)-1) {
@@ -668,6 +674,19 @@ func mergeOnePair(net *Network, st *bundleState) bool {
 				st.neg[key] = struct{}{}
 				continue
 			}
+			// Co-location this tight is taken as proof of one corridor,
+			// but a crossing shallow enough passes it too: at 5° two
+			// lines stay within 4 m of each other for 90 m. The 1's
+			// lead into South Ferry slides across the 4·5's Joralemon
+			// tubes that way, and merged with them it drew as a wavy
+			// ribbon that hooked back at its terminal. A shared corridor
+			// holds its lines level through the run; a crossing carries b
+			// steadily from one side of a to the other — a V, never a
+			// plateau, the same test the corridor tail applies.
+			if disjoint && crossesThrough(la, lb, a1, a2, reach) {
+				st.neg[key] = struct{}{}
+				continue
+			}
 			if applyMerge(net, st, a, b, a1, a2) {
 				return true
 			}
@@ -675,6 +694,90 @@ func mergeOnePair(net *Network, st *bundleState) bool {
 		}
 	}
 	return false
+}
+
+// forkSlope is the spread rate past which two lines leaving a shared end
+// are a fork: a metre apart for every ten along, which is 6°.
+const forkSlope = 0.1
+
+// forksAway reports whether b leaves a steadily over most of a's samples
+// between the anchor index and the far index (either order): from its
+// closest approach on, farther at every quarter than the one before, and
+// spreading at forkSlope or more. That is two lines parting, not one
+// corridor. A corridor that begins at the anchor spreads to its track
+// spacing and HOLDS it; the B·D leaving the A·C above 145 St crosses under
+// it 30 m past the junction and then only ever widens — 16 m apart 80 m
+// on — and bundled over that stretch it rode the A·C's tracks and then
+// stepped sideways onto its own.
+func forksAway(lb *geo.Line, samples []geo.Pt, anchor, far int, ds float64) bool {
+	step := 1
+	if far < anchor {
+		step = -1
+	}
+	n := (far - anchor) * step
+	if n < 4 {
+		return false
+	}
+	near, nearD := anchor, math.Inf(1)
+	for i := anchor; i != far+step; i += step {
+		if d := lb.DistTo(samples[i]); d < nearD {
+			near, nearD = i, d
+		}
+	}
+	m := (far - near) * step
+	if m < 4 || float64(m) < 0.6*float64(n) {
+		return false // mostly level: the parting is only its last stretch
+	}
+	prev := nearD
+	for k := 1; k <= 4; k++ {
+		d := lb.DistTo(samples[near+step*(m*k/4)])
+		if d < prev+1 {
+			return false
+		}
+		prev = d
+	}
+	return prev-nearD >= forkSlope*float64(m)*ds
+}
+
+// crossesThrough reports whether b passes from one side of a to the other
+// across a's arc interval [a1, a2] at a steady rate: well out on opposite
+// sides at the two ends, at a real angle, and never turning back in
+// between. Two lines settled on one median wander about zero instead.
+func crossesThrough(la, lb *geo.Line, a1, a2, reach float64) bool {
+	side := func(arc float64) float64 {
+		q := la.AtArc(arc)
+		t := la.TangentAtArc(arc, 15)
+		arcB, _ := lb.ProjectArc(q)
+		v := lb.AtArc(arcB).Sub(q)
+		return t.X*v.Y - t.Y*v.X
+	}
+	const n = 8
+	const slack = 0.5 // m of backsliding that is still "steady"
+	s0, s1 := side(a1), side(a2)
+	if s0*s1 >= 0 || math.Abs(s0) < reach/2 || math.Abs(s1) < reach/2 {
+		return false
+	}
+	// ...and at a real angle. Two lines sharing the Fourth Avenue trunk
+	// drift from one side of their median to the other over a kilometre,
+	// 0.4°, and that is one corridor settling; the 1 crosses the 4·5 at
+	// 5°. Below crossSlope (2°) it is not a crossing but a co-run.
+	const crossSlope = 0.035
+	if (math.Abs(s0)+math.Abs(s1))/math.Max(1, a2-a1) < crossSlope {
+		return false
+	}
+	dir := 1.0
+	if s1 < s0 {
+		dir = -1
+	}
+	prev := s0
+	for k := 1; k <= n; k++ {
+		cur := side(a1 + (a2-a1)*float64(k)/n)
+		if dir*(cur-prev) < -slack {
+			return false
+		}
+		prev = cur
+	}
+	return true
 }
 
 // mergeLog, when set (tests), traces every applied merge.
@@ -741,14 +844,47 @@ func applyMerge(net *Network, st *bundleState, a, b int, a1, a2 float64, minSpan
 		blendT = 0
 	}
 	mid := bundle.SubLine(la, a1, a2)
-	var mpts []geo.Pt
-	for _, q := range mid.Resample(6) {
+	qs := mid.Resample(6)
+	mpts := make([]geo.Pt, len(qs))
+	barc := make([]float64, len(qs)) // where on b each sample pairs, -1 = out of range
+	for i, q := range qs {
 		arc, d, ok := lb.ProjectArcCapped(q, mergeDist*1.5+1)
 		if !ok || d > mergeDist*1.5 {
-			mpts = append(mpts, q)
+			mpts[i], barc[i] = q, -1
 			continue
 		}
-		mpts = append(mpts, geo.Lerp(q, lb.AtArc(arc), blendT))
+		mpts[i], barc[i] = geo.Lerp(q, lb.AtArc(arc), blendT), arc
+	}
+	// A bulge INSIDE the interval — b out of range, in range again further
+	// on — is a lens: the two sides part and rejoin with no junction
+	// between, and the pair is still one corridor through it. Keeping a's
+	// side there drew one direction and dropped the other (the Central
+	// line's two tracks run 150 m apart round White City, and the merged
+	// line rode the westbound). The midline pairs the sides by arc
+	// fraction, as mergeDirectionLenses does: nearest-point projection
+	// across a bulge collapses onto its ends. Out of range at an END of
+	// the interval is not a lens but the pair fanning apart, and stays on
+	// a.
+	for i := 0; i < len(qs); {
+		if barc[i] >= 0 {
+			i++
+			continue
+		}
+		j := i
+		for j < len(qs) && barc[j] < 0 {
+			j++
+		}
+		if i > 0 && j < len(qs) {
+			t0, t1 := barc[i-1], barc[j]
+			spanA := 6.0 * float64(j-i+1)
+			if r := math.Abs(t1-t0) / spanA; r >= 0.5 && r <= 2 {
+				for k := i; k < j; k++ {
+					f := float64(k-i+1) / float64(j-i+1)
+					mpts[k] = geo.Lerp(qs[k], lb.AtArc(t0+(t1-t0)*f), blendT)
+				}
+			}
+		}
+		i = j
 	}
 	if len(mpts) < 2 {
 		return false

@@ -20,6 +20,7 @@ type trackGraph struct {
 	pieces  []*geo.Line
 	grid    *geo.Grid   // indexes pieces (line index == piece id)
 	turn    [][]float64 // turnDeg per directed edge, aligned with To-node's Out
+	tipRev  [][]bool    // switch-tip reversal per directed edge, aligned with turn
 	isXover []bool      // crossoverWays[edge.Way], snapshotted at build
 	isYard  []bool      // tagged yard steel, snapshotted at build
 	lvl     []int       // wayLevels[edge.Way], snapshotted at build
@@ -41,6 +42,16 @@ type tgEdge struct {
 func (g *trackGraph) rev(e int) int { return e ^ 1 }
 
 const weldEps = 0.6 // m; OSM shared nodes survive GeoJSON at cm precision
+
+// tipReverseDeg: past this heading change, stepping between two pieces at
+// a switch is not a turn but a reversal at its tip — the two legs leave
+// the node on the same side, a few degrees apart, and a train gets from
+// one to the other only by stopping and changing ends. It counts only
+// where one of the two legs is tagged yard steel (see tipRev below): that
+// is where a siding offers the DP a place to change ends that no revenue
+// train uses, and main-to-main tips are how a route reaches the track its
+// co-runners already ride (owner's rule 1.1).
+const tipReverseDeg = 135.0
 
 // layerOf: rails, streets and seaways are disjoint physical layers — a
 // road crossing a subway grate in plan view is not a junction, and a
@@ -185,6 +196,7 @@ func buildTrackGraph(tracks []bundle.Track) *trackGraph {
 	// pure functions of immutable graph geometry and the (already set)
 	// crossover/level registries — computed once, identical values
 	g.turn = make([][]float64, len(g.edges))
+	g.tipRev = make([][]bool, len(g.edges))
 	g.isXover = make([]bool, len(g.edges))
 	g.isYard = make([]bool, len(g.edges))
 	g.lvl = make([]int, len(g.edges))
@@ -192,12 +204,28 @@ func buildTrackGraph(tracks []bundle.Track) *trackGraph {
 		g.isXover[e] = crossoverWays[g.edges[e].Way]
 		g.isYard[e] = isYardWay(g.edges[e].Way)
 		g.lvl[e] = wayLevels[g.edges[e].Way]
+	}
+	for e := range g.edges {
 		outs := g.nodes[g.edges[e].To].Out
 		t := make([]float64, len(outs))
+		r := make([]bool, len(outs))
+		// a switch has three legs or more; a degree-2 node that doubles
+		// back is a drawn hairpin, and its turn is the only way through
+		// — and heavy rail only. A bus does turn back at an acute street
+		// corner, ferry lanes fan out from a pier, and street tram
+		// junctions are webs of metre-long curve pieces, tagged siding
+		// even where revenue cars ride them: barring their tips sent
+		// Toronto's 510 round the Charlotte loop and the 506 300 m off
+		// its shape.
+		atSwitch := len(outs) >= 3 && layerOf(g.edges[e].Way) == "rail" &&
+			wayRailClass[g.edges[e].Way] != "tram"
 		for i, b := range outs {
 			t[i] = g.turnDeg(e, b)
+			r[i] = atSwitch && b != g.rev(e) && t[i] > tipReverseDeg &&
+				(g.isYard[e] || g.isYard[b])
 		}
 		g.turn[e] = t
+		g.tipRev[e] = r
 	}
 	return g
 }

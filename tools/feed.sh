@@ -114,6 +114,12 @@ rail() { # $1 = feed key
   out=$(get "$feed" rail)
   [ -n "$out" ] || { echo "$feed: no 'rail' path in $CFG"; exit 2; }
   bbox "$feed"
+  # the track must reach past the window: chart keeps every shape ~2 km
+  # (0.02°) beyond the bbox so a line runs off the map, and a shape with
+  # no track under it is bridged, not matched. Fetched for the bbox alone,
+  # Paris bridged 830 km of RER and Transilien in that band.
+  w=$(python3 -c "print($w-0.03)"); s=$(python3 -c "print($s-0.03)")
+  e=$(python3 -c "print($e+0.03)"); n=$(python3 -c "print($n+0.03)")
 
   # every drawable infrastructure class (docs/MODES.md): the rail family
   # plus cable-supported aerialways. disused|construction ride along
@@ -303,7 +309,9 @@ stops() { # $1 = feed key
   # every element that can carry a station name: nodes for stop positions,
   # tram stops, bus stops and platforms, ways/relations for station
   # buildings and complexes.
-  # 'out center' gives ways and relations a representative point.
+  # 'out center' gives ways and relations a representative point. Rail
+  # platform ways come with their outline instead: a tram stop is on its
+  # platform or it is misfiled, and only the outline can say.
   query="[out:json][timeout:600];
 (
 node[\"railway\"~\"^(station|halt|tram_stop)\$\"]($s,$w,$n,$e);
@@ -318,7 +326,12 @@ node[\"public_transport\"=\"platform\"]($s,$w,$n,$e);
 node[\"amenity\"=\"ferry_terminal\"]($s,$w,$n,$e);
 way[\"amenity\"=\"ferry_terminal\"]($s,$w,$n,$e);
 );
-out center;"
+out center;
+(
+way[\"railway\"=\"platform\"]($s,$w,$n,$e);
+way[\"public_transport\"=\"platform\"]($s,$w,$n,$e);
+);
+out geom;"
 
   mkdir -p "$(dirname "$out")"
   tmp="$out.tmp"

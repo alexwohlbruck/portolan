@@ -5,6 +5,84 @@ still allowed to move between minor versions, and when it does it is said
 here plainly — a downstream renderer that pins pixel diffs cares about
 that more than it cares about the API.
 
+## 0.7.0
+
+### Lines stay on their own track where the shape leaves it
+
+Geometry moves in this release, on rail, tram and ferry.
+
+A route's published shape and the mapped track disagree in a handful of
+recurring ways, and each one drew a line where no train runs. They are
+handled where they arise:
+
+- **Gaps are walked from the right end.** A bridge across a stretch the
+  matcher could not place is laid along real track from the piece already
+  ridden, and only as far as the shape goes. Santiago's Line 4 rode out a
+  siding and back at every gap; FGC's Llobregat trains crossed the Gornal
+  S-curve twice; Vienna's U2 reversed 1.3 km out of Schottentor.
+- **Shapes that are only station-to-station chords are walked between
+  stations.** Montreal's metro publishes straight lines; the line now
+  follows the tunnel.
+- **Terminals end where the shape ends.** Mexico City's Toluca train ran
+  8 km past its last stop at full service. Where trips disagree about a
+  shape's ends, the widest pair is the terminal (LA's E Line to Santa
+  Monica).
+- **A tram does not leave its rails.** A streetcar pattern that fails to
+  match while its route has patterns that pass is a diversion or a
+  replacement bus filed under the tram's route id (Toronto's 507 shuttle
+  along Lake Shore) and is not drawn. A trackless stretch over 400 m in a
+  pattern that does match is left open.
+- **A rare variant that fails does not fail the route.** A rail pattern
+  carrying under a tenth of its route's trips that fails the match gate,
+  while the rest pass, is a depot run or a one-off and is dropped with a
+  log line.
+- **Ferries ride lanes only as far as their shape does**, and are not
+  counted as bridged track.
+- **A mistyped route rides the track it has.** A route with no track of
+  its own class in the extract (Santiago's Metrotren, typed tram) takes
+  the class it does have, without the long-chord penalty.
+
+Every match now logs how much of the matched length rides more than 25 m
+off its own shape and how much is bridged. `chart --max-off-shape <pct>`
+turns that into a gate, for feeds whose shapes trace the track.
+
+### Bus stops stand on their OSM poles
+
+The corrected export renamed stops from OSM but kept the feed's
+coordinates, so a misplaced stop sent riders to the wrong corner: Via's
+Boulder HOP files Folsom & Goss 67 m up the block. A bus stop matched to
+an OSM pole now takes the pole's position, when the pole stands on the
+right of the buses that call there and within 25 m along the street.
+
+Both limits are measured. Taking every matched pole put 42 stops on the
+wrong side of the street for 9 it fixed, checked against live bus
+positions in New York, Denver and Philadelphia: a name finds the other
+direction's pole as readily as this one's. And an agency that moves a
+stop across an intersection leaves the old pole mapped, so past 25 m the
+feed is right more often than the pole.
+
+A coded pole farther along is still taken when a neighbouring feed files
+the same stop code on it. `sync` passes each build its overlapping
+neighbours as `--peer-gtfs`, and RTD's copy of four HOP stops puts them
+on their poles. Three such stops and none the other way show the feed
+misplaces stops, and its remaining coded poles are believed too, which is
+what moves Folsom & Goss.
+
+### Tram stops stand on their platforms
+
+A tram stop the feed files off its platform moves onto it in the
+corrected export. Charlotte's Gold Line files seven of its stops 11 to
+43 m up the street from the platforms riders board at. The stops extract
+now carries the outline of every platform mapped as a way, and a tram
+stop more than 10 m from any outline moves just inside the nearest end of
+the one platform along its own track within 45 m. Two platforms as near
+as each other, or none along the track, and it stays.
+
+Feeds are mostly right already: 228 of TriMet's 234 tram stops and 84 of
+RTD's 95 are on their platform, and neither moves more than two. Extracts
+fetched before this have no outlines and move nothing until refetched
+(`tools/feed.sh stops <feed>`).
+
 ## 0.6.4
 
 ### Bus stops take OSM names without a street layer

@@ -7,7 +7,9 @@ set -uo pipefail
 cd "$(dirname "$0")/.."
 while read -r f; do
   [ -n "$f" ] || continue
-  bbox=$(jq -r --arg f "$f" '.feeds[$f].bbox | join(",")' portolan.json)
+  # 0.03° past the window: chart keeps shapes ~2 km beyond the bbox, and
+  # they need track under them there (see rail() in tools/feed.sh)
+  bbox=$(jq -r --arg f "$f" '.feeds[$f].bbox | [.[0]-0.03, .[1]-0.03, .[2]+0.03, .[3]+0.03] | join(",")' portolan.json)
   parts=()
   for all in build/pbf/*-railall.osm.pbf; do
     r=$(basename "$all" -railall.osm.pbf)

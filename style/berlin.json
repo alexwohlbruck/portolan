@@ -3,5 +3,41 @@
     "Berliner Verkehrsbetriebe": {
       "shape": "rounded"
     }
+  },
+  "modes": {
+    "tram": {
+      "color": "BE1414",
+      "width": 0.5,
+      "opacity": 0.7
+    }
+  },
+  "routes": {
+    "U1": {
+      "color": "7DAD4C"
+    },
+    "U2": {
+      "color": "DA421E"
+    },
+    "U3": {
+      "color": "16683D"
+    },
+    "U4": {
+      "color": "F0D722"
+    },
+    "U5": {
+      "color": "7E5330"
+    },
+    "U6": {
+      "color": "8C6DAB"
+    },
+    "U7": {
+      "color": "528DBA"
+    },
+    "U8": {
+      "color": "224F86"
+    },
+    "U9": {
+      "color": "F3791D"
+    }
   }
 }

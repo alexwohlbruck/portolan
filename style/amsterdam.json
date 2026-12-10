@@ -15,5 +15,20 @@
     "54": {
       "shape": "rounded"
     }
+  },
+  "modes": {
+    "tram": {
+      "color": "004B9B",
+      "width": 0.5,
+      "opacity": 0.75
+    }
+  },
+  "agencies": {
+    "NS": {
+      "color": "4D5560"
+    },
+    "NS International": {
+      "color": "4D5560"
+    }
   }
 }

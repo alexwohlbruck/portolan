@@ -99,7 +99,7 @@ func TestGhostGaps(t *testing.T) {
 			fmt.Printf("  flankB piece %d way %s len %.0fm From@%s (comp %d)\n",
 				b.Piece, g.edges[eb].Way, lb, ll(g.nodes[g.edges[eb].From].At), cb)
 			for _, budget := range []float64{350, 4*gl + 400, 3000, 10000} {
-				w := m.walk(ea, eb, budget)
+				w := m.walk(ea, eb, budget, true)
 				status := "FAIL"
 				if w.ok {
 					status = fmt.Sprintf("ok cost=%.0f via=%d", w.cost, len(w.via))
@@ -108,7 +108,7 @@ func TestGhostGaps(t *testing.T) {
 			}
 			// orientation variants at the generous budget
 			for _, v := range [][2]int{{ea ^ 1, eb}, {ea, eb ^ 1}, {ea ^ 1, eb ^ 1}} {
-				w := m.walk(v[0], v[1], 4*gl+400)
+				w := m.walk(v[0], v[1], 4*gl+400, true)
 				if w.ok {
 					fmt.Printf("  walk variant u^%d v^%d: ok cost=%.0f via=%d\n",
 						v[0]&1, v[1]&1, w.cost, len(w.via))

@@ -116,6 +116,11 @@ func assembleChart(doc *Obj, cfg registry.Config, key, buildDir, styleDir,
 	if exportGTFS != "" {
 		argv = append(argv, "--export-gtfs", exportGTFS)
 	}
+	if fc.Stops != "" {
+		if peers := peerZips(cfg, key); len(peers) > 0 {
+			argv = append(argv, "--peer-gtfs", strings.Join(peers, ","))
+		}
+	}
 	// onestop ids ride in from the registry for every zip in the build —
 	// by hand this is chart --onestop (docs/SYNC.md tile contract)
 	if ids := onestopArg(cfg, zips); ids != "" {
@@ -705,4 +710,59 @@ func railCovers(path string, bbox []float64) bool {
 		return false
 	}
 	return w-0.05 <= bbox[0] && s-0.05 <= bbox[1] && e+0.05 >= bbox[2] && n+0.05 >= bbox[3]
+}
+
+// maxPeers bounds how many neighbours a build reads stops from: a
+// national feed overlaps every city in the registry.
+const maxPeers = 48
+
+// peerZips lists the primary zip of every other feed whose window
+// overlaps this one's, nearest first. Chart reads only their stops.txt,
+// as a second opinion on where a shared bus stop stands.
+func peerZips(cfg registry.Config, key string) []string {
+	fc := cfg.Feeds[key]
+	if len(fc.BBox) != 4 {
+		return nil
+	}
+	own := map[string]bool{}
+	for _, p := range strings.Split(fc.GTFS, ",") {
+		own[strings.TrimSpace(p)] = true
+	}
+	mid := func(b []float64) (float64, float64) { return (b[0] + b[2]) / 2, (b[1] + b[3]) / 2 }
+	x0, y0 := mid(fc.BBox)
+	type peer struct {
+		zip  string
+		dist float64
+	}
+	var peers []peer
+	seen := map[string]bool{}
+	for k, o := range cfg.Feeds {
+		zip := o.PrimaryGTFS()
+		if k == key || len(o.Members) > 0 || len(o.BBox) != 4 || zip == "" || own[zip] || seen[zip] {
+			continue
+		}
+		if o.BBox[0] > fc.BBox[2] || o.BBox[2] < fc.BBox[0] || o.BBox[1] > fc.BBox[3] || o.BBox[3] < fc.BBox[1] {
+			continue
+		}
+		if st, err := os.Stat(zip); err != nil || st.Size() == 0 {
+			continue
+		}
+		seen[zip] = true
+		x, y := mid(o.BBox)
+		peers = append(peers, peer{zip, math.Hypot(x-x0, y-y0)})
+	}
+	sort.Slice(peers, func(i, j int) bool {
+		if peers[i].dist != peers[j].dist {
+			return peers[i].dist < peers[j].dist
+		}
+		return peers[i].zip < peers[j].zip
+	})
+	if len(peers) > maxPeers {
+		peers = peers[:maxPeers]
+	}
+	out := make([]string, len(peers))
+	for i, p := range peers {
+		out[i] = p.zip
+	}
+	return out
 }
