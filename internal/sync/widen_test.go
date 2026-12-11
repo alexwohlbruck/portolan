@@ -435,3 +435,118 @@ func TestGroupPreflightMergesTheStreetsItHas(t *testing.T) {
 		t.Errorf("the missing source went unreported: %q", logged)
 	}
 }
+
+// A group extract carrying an Amtrak overlay stretches coast-to-coast even
+// though the group's own window is one metro area (e.g. Dallas). Sorting by
+// bbox area put Dallas ahead of every regional/national feed, so railCovers
+// matched Dallas's file for LA/Miami/San Miguel and clipFC overwrote their
+// rail extracts with empty cuts.
+func TestFeedPreflightIgnoresNonContainingBBoxAndSparserCuts(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	if err := os.MkdirAll("build", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	line := func(id string, w, s, e, n float64) string {
+		return `{"type":"Feature","id":"` + id + `","geometry":{"type":"LineString","coordinates":[[` +
+			ff(w) + `,` + ff(s) + `],[` + ff(e) + `,` + ff(n) + `]]}}`
+	}
+	mkRail := func(name string, feats []string) string {
+		p := filepath.Join("build", name)
+		// pad past railCovers' 2 KB floor with distant ways
+		all := append([]string(nil), feats...)
+		for i := 0; i < 40; i++ {
+			all = append(all, line(fmt.Sprintf("pad-%d", i), -97.1, 32.8, -97.0, 32.9))
+		}
+		write(t, p, `{"type":"FeatureCollection","features":[`+strings.Join(all, ",")+`]}`)
+		return p
+	}
+
+	// LA's own extract has 3 local ways inside LA's bbox [-118.6, 33.7, -117.7, 34.4],
+	// but stops short of the eastern edge so railCovers(la-rail) is false.
+	laRail := mkRail("la-rail.geojson", []string{
+		line("la-1", -118.5, 33.8, -118.1, 34.1),
+		line("la-2", -118.4, 33.9, -118.0, 34.2),
+		line("la-3", -118.3, 34.0, -118.0, 34.3),
+	})
+	// Dallas has a small metro bbox [-97.6, 32.5, -96.5, 33.3], but its file
+	// happens to carry coast-to-coast features (including 5 ways inside LA!).
+	// Its own bbox does NOT cover LA, so feedPreflight must never borrow from it.
+	dallasRail := mkRail("dallas-rail.geojson", []string{
+		line("coast-w", -125, 25, -124, 26),
+		line("coast-e", -67, 48, -66, 49),
+		line("d-la-1", -118.5, 33.8, -118.1, 34.1),
+		line("d-la-2", -118.4, 33.9, -118.0, 34.2),
+		line("d-la-3", -118.3, 34.0, -118.0, 34.3),
+		line("d-la-4", -118.2, 34.0, -117.8, 34.3),
+		line("d-la-5", -118.1, 34.1, -117.7, 34.4),
+	})
+	// A continental feed whose bbox DOES cover LA, and whose file extent covers
+	// LA, but it only has 1 way inside LA's bbox (fewer than LA's own 3 ways).
+	sparseUSRail := mkRail("amtrak-sparse-rail.geojson", []string{
+		line("coast-w", -125, 25, -124, 26),
+		line("coast-e", -67, 48, -66, 49),
+		line("amx-la", -118.3, 34.0, -117.8, 34.1),
+	})
+
+	cfg, _ := loadFixtureCfg(t, `{"feeds":{
+	  "la":{"bbox":[-118.6,33.7,-117.7,34.4],"rail":"`+laRail+`"},
+	  "dallas":{"bbox":[-97.6,32.5,-96.5,33.3],"rail":"`+dallasRail+`"},
+	  "amtrak-sparse":{"bbox":[-126,24,-66,50.5],"rail":"`+sparseUSRail+`"}
+	}}`)
+
+	beforeRaw, err := os.ReadFile(laRail)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logged string
+	if err := feedPreflight(cfg, "la", "build", func(f string, a ...any) {
+		logged += fmt.Sprintf(f, a...) + "\n"
+	}); err != nil {
+		t.Fatal(err)
+	}
+	afterRaw, err := os.ReadFile(laRail)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(beforeRaw) != string(afterRaw) {
+		t.Fatalf("la-rail.geojson was overwritten (log: %q)", logged)
+	}
+	if strings.Contains(logged, "cut a rail extract") {
+		t.Errorf("unexpected cut logged: %q", logged)
+	}
+}
+
+// Even when a feed's own extract is missing (0 ways), feedPreflight must not
+// write an empty cut from an enclosing candidate that has zero ways in the window.
+func TestFeedPreflightNeverWritesEmptyCut(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	if err := os.MkdirAll("build", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	line := func(id string, w, s, e, n float64) string {
+		return `{"type":"Feature","id":"` + id + `","geometry":{"type":"LineString","coordinates":[[` +
+			ff(w) + `,` + ff(s) + `],[` + ff(e) + `,` + ff(n) + `]]}}`
+	}
+	feats := []string{
+		line("nw", -125, 48, -124, 49),
+		line("se", -67, 25, -66, 26),
+	}
+	for i := 0; i < 40; i++ {
+		feats = append(feats, line(fmt.Sprintf("pad-%d", i), -74.0, 40.7, -73.9, 40.8))
+	}
+	write(t, "build/continental-rail.geojson", `{"type":"FeatureCollection","features":[`+strings.Join(feats, ",")+`]}`)
+
+	cfg, _ := loadFixtureCfg(t, `{"feeds":{
+	  "sanmiguel":{"bbox":[-108.6,37.6,-107.7,38.5],"rail":"build/sanmiguel-rail.geojson"},
+	  "continental":{"bbox":[-126,24,-66,50.5],"rail":"build/continental-rail.geojson"}
+	}}`)
+
+	if err := feedPreflight(cfg, "sanmiguel", "build", func(string, ...any) {}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat("build/sanmiguel-rail.geojson"); !os.IsNotExist(err) {
+		t.Fatalf("empty cut was written to build/sanmiguel-rail.geojson")
+	}
+}
