@@ -445,7 +445,11 @@ func clipFC(dst string, srcs []string, bbox []float64) (int, error) {
 func feedPreflight(cfg registry.Config, key, buildDir string,
 	logf func(string, ...any)) error {
 	fc := cfg.Feeds[key]
-	if fc.Rail == "" || len(fc.BBox) != 4 || railCovers(fc.Rail, fc.BBox) {
+	if fc.Rail == "" || len(fc.BBox) != 4 {
+		return nil
+	}
+	covers, have := railStats(fc.Rail, fc.BBox)
+	if covers {
 		return nil
 	}
 	// A GROUP THIS FEED BELONGS TO FIRST. Its extract covers every member by
@@ -454,9 +458,13 @@ func feedPreflight(cfg registry.Config, key, buildDir string,
 	// from a national intercity BUS feed — the widest window in the registry
 	// — and the build died with "no regular-service rail ways".
 	//
-	// Failing that, the SMALLEST covering extract: a minimal superset of this
-	// feed's own window is far likelier to be the regional railway it runs on
-	// than some continental network that happens to enclose it.
+	// Failing that, the SMALLEST covering extract whose own window covers
+	// this feed's window: a minimal superset of this feed's own window is far
+	// likelier to be the regional railway it runs on than some continental
+	// network that happens to enclose it. Requiring other.BBox to cover
+	// fc.BBox also stops an unrelated metro group whose extract happens to
+	// carry stray continental ways (e.g. an Amtrak overlay) from matching on
+	// bounding-box extent alone.
 	type cand struct {
 		path  string
 		area  float64
@@ -464,14 +472,14 @@ func feedPreflight(cfg registry.Config, key, buildDir string,
 	}
 	// Rank first, read after. The ranking keys — window area and group
 	// membership — come from the registry alone, so the candidates can be
-	// ordered before a single file is opened and railCovers (a full read
+	// ordered before a single file is opened and railStats (a full read
 	// of each extract) tested in rank order, stopping at the first hit.
 	// The old shape tested coverage on every extract in the registry —
 	// gigabytes of reads to pick the one file the sort would choose
 	// anyway. Feeds iterate in sorted key order and the sort is stable,
 	// so a tie between equally-ranked extracts lands deterministically.
 	var cands []cand
-	seen := map[string]bool{}
+	byPath := map[string]int{}
 	feedKeys := make([]string, 0, len(cfg.Feeds))
 	for k := range cfg.Feeds {
 		feedKeys = append(feedKeys, k)
@@ -480,17 +488,16 @@ func feedPreflight(cfg registry.Config, key, buildDir string,
 	for _, fk := range feedKeys {
 		other := cfg.Feeds[fk]
 		p := other.Rail
-		if p == "" || p == fc.Rail || seen[p] {
+		if p == "" || p == fc.Rail {
+			continue
+		}
+		if !bboxCovers(other.BBox, fc.BBox) {
 			continue
 		}
 		if st, err := os.Stat(p); err != nil || st.Size() == 0 {
 			continue
 		}
-		seen[p] = true
-		a := math.Inf(1)
-		if len(other.BBox) == 4 {
-			a = (other.BBox[2] - other.BBox[0]) * (other.BBox[3] - other.BBox[1])
-		}
+		a := (other.BBox[2] - other.BBox[0]) * (other.BBox[3] - other.BBox[1])
 		owned := false
 		for _, m := range other.Members {
 			if m == key {
@@ -498,7 +505,16 @@ func feedPreflight(cfg registry.Config, key, buildDir string,
 				break
 			}
 		}
-		cands = append(cands, cand{p, a, owned})
+		c := cand{p, a, owned}
+		if idx, exists := byPath[p]; exists {
+			prev := cands[idx]
+			if (c.owned && !prev.owned) || (c.owned == prev.owned && c.area < prev.area) {
+				cands[idx] = c
+			}
+			continue
+		}
+		byPath[p] = len(cands)
+		cands = append(cands, c)
 	}
 	sort.SliceStable(cands, func(i, j int) bool {
 		if cands[i].owned != cands[j].owned {
@@ -507,7 +523,8 @@ func feedPreflight(cfg registry.Config, key, buildDir string,
 		return cands[i].area < cands[j].area
 	})
 	for _, c := range cands {
-		if !railCovers(c.path, fc.BBox) {
+		ok, inBBox := railStats(c.path, fc.BBox)
+		if !ok || inBBox == 0 || inBBox < have {
 			continue
 		}
 		dst := fc.Rail
@@ -611,34 +628,53 @@ func groupPreflight(cfg registry.Config, key, buildDir string,
 	return nil
 }
 
+// bboxCovers reports whether outer covers inner within the same 0.05° slack
+// railCovers uses.
+func bboxCovers(outer, inner []float64) bool {
+	return len(outer) == 4 && len(inner) == 4 &&
+		outer[0]-0.05 <= inner[0] &&
+		outer[1]-0.05 <= inner[1] &&
+		outer[2]+0.05 >= inner[2] &&
+		outer[3]+0.05 >= inner[3]
+}
+
 // railCovers ports groupbuild.sh's coverage check: the extract exists,
 // is more than trivially small, and its feature extent covers the
 // group's bbox within 0.05 degrees of slack.
 func railCovers(path string, bbox []float64) bool {
+	covers, _ := railStats(path, bbox)
+	return covers
+}
+
+// railStats streams a GeoJSON rail extract once and returns whether its
+// LineString/MultiLineString extent covers bbox (with 0.05° slack and a
+// 2 KB floor, matching railCovers) plus the deduplicated count of features
+// whose own extent meets bbox (matching clipFC).
+func railStats(path string, bbox []float64) (covers bool, inBBox int) {
 	st, err := os.Stat(path)
-	if err != nil || st.Size() < 2048 {
-		return false
+	if err != nil || st.Size() == 0 {
+		return false, 0
 	}
 	if len(bbox) != 4 {
-		return true
+		return st.Size() >= 2048, 0
 	}
-	// Streamed, one feature at a time: this is a boolean predicate over a
-	// file that can be hundreds of MB, and the whole-collection Unmarshal
+	// Streamed, one feature at a time: this is a predicate over a file
+	// that can be hundreds of MB, and the whole-collection Unmarshal
 	// it replaces held file + decoded copy live at once — per candidate,
 	// inside feedPreflight's scan. Any malformed input answers false,
 	// exactly as the Unmarshal did.
 	f, err := os.Open(path)
 	if err != nil {
-		return false
+		return false, 0
 	}
 	defer f.Close()
 	dec := json.NewDecoder(bufio.NewReaderSize(f, 1<<20))
 	t, err := dec.Token()
 	if err != nil {
-		return false
+		return false, 0
 	}
 	if d, ok := t.(json.Delim); !ok || d != '{' {
-		return false
+		return false, 0
 	}
 	w, s := math.Inf(1), math.Inf(1)
 	e, n := math.Inf(-1), math.Inf(-1)
@@ -648,68 +684,69 @@ func railCovers(path string, bbox []float64) bool {
 		s = math.Min(s, c[1])
 		n = math.Max(n, c[1])
 	}
+	seen := map[string]bool{}
 	for dec.More() {
 		kt, err := dec.Token()
 		if err != nil {
-			return false
+			return false, 0
 		}
 		key, _ := kt.(string)
 		if key != "features" {
 			var skip json.RawMessage
 			if dec.Decode(&skip) != nil {
-				return false
+				return false, 0
 			}
 			continue
 		}
 		at, err := dec.Token()
 		if err != nil {
-			return false
+			return false, 0
 		}
 		if d, ok := at.(json.Delim); !ok || d != '[' {
-			return false
+			return false, 0
 		}
 		for dec.More() {
 			var ft struct {
+				ID       any `json:"id"`
 				Geometry struct {
 					Type        string          `json:"type"`
 					Coordinates json.RawMessage `json:"coordinates"`
 				} `json:"geometry"`
 			}
 			if dec.Decode(&ft) != nil {
-				return false
+				return false, 0
 			}
-			switch ft.Geometry.Type {
-			case "LineString":
-				var pts [][2]float64
-				if json.Unmarshal(ft.Geometry.Coordinates, &pts) != nil {
-					continue
-				}
-				for _, c := range pts {
-					take(c)
-				}
-			case "MultiLineString":
-				var parts [][][2]float64
-				if json.Unmarshal(ft.Geometry.Coordinates, &parts) != nil {
-					continue
-				}
-				for _, pts := range parts {
-					for _, c := range pts {
-						take(c)
+			fw, fs, fe, fn, ok := featureBBox(ft.Geometry.Type, ft.Geometry.Coordinates)
+			if !ok {
+				continue
+			}
+			if ft.Geometry.Type == "LineString" || ft.Geometry.Type == "MultiLineString" {
+				take([2]float64{fw, fs})
+				take([2]float64{fe, fn})
+			}
+			if !(fw > bbox[2] || fe < bbox[0] || fs > bbox[3] || fn < bbox[1]) {
+				if ft.ID != nil {
+					id := fmt.Sprint(ft.ID)
+					if seen[id] {
+						continue
 					}
+					seen[id] = true
 				}
+				inBBox++
 			}
 		}
 		if _, err := dec.Token(); err != nil { // closing ]
-			return false
+			return false, 0
 		}
 	}
 	if _, err := dec.Token(); err != nil { // closing }
-		return false
+		return false, 0
 	}
 	if _, err := dec.Token(); err != io.EOF { // trailing garbage failed Unmarshal too
-		return false
+		return false, 0
 	}
-	return w-0.05 <= bbox[0] && s-0.05 <= bbox[1] && e+0.05 >= bbox[2] && n+0.05 >= bbox[3]
+	covers = st.Size() >= 2048 && w-0.05 <= bbox[0] && s-0.05 <= bbox[1] && e+0.05 >= bbox[2] && n+0.05 >= bbox[3]
+	return covers, inBBox
 }
 
 // maxPeers bounds how many neighbours a build reads stops from: a

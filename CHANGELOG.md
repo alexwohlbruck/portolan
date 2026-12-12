@@ -5,6 +5,13 @@ still allowed to move between minor versions, and when it does it is said
 here plainly — a downstream renderer that pins pixel diffs cares about
 that more than it cares about the API.
 
+## 0.7.1
+
+### Sync preflight no longer overwrites rail extracts with sparser cuts
+
+- **`feedPreflight` only borrows from enclosing windows.** Candidate rail extracts must now have a configured `bbox` covering the feed's window (within 0.05° slack), preventing unrelated metro extracts with unclipped continental overlays (e.g. Dallas/Brownsville) from matching on file extent alone.
+- **Never replace an extract with fewer ways.** A single streaming pass (`railStats`) counts distinct features intersecting the target window alongside extent coverage, skipping empty cuts or any candidate with fewer in-window ways than the feed already has.
+
 ## 0.7.0
 
 ### Lines stay on their own track where the shape leaves it
