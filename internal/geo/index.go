@@ -7,10 +7,19 @@ import (
 
 // Grid is a uniform spatial hash over line segments — the only index the
 // pipeline needs (cities fit in memory as vectors; no R-tree, no raster).
+// For city-scale extents (≤ 2M cells) it packs cells into a flat 2D CSR array
+// for O(1) array-indexed lookup without map hashing; continental extents keep
+// the sparse map.
 type Grid struct {
 	cell  float64
 	cells map[uint64][]segRef
 	lines []*Line
+	// Flat 2D CSR representation when flat == true
+	flat           bool
+	minX, minY     int
+	nx, ny         int
+	cellStart      []int32 // len = nx*ny + 1
+	flatRefs       []segRef
 }
 
 type segRef struct{ line, seg int }
@@ -19,15 +28,78 @@ type segRef struct{ line, seg int }
 // (choose ≥ the largest query reach, typically 32–64 m).
 func NewGrid(lines []*Line, cell float64) *Grid {
 	g := &Grid{cell: cell, cells: map[uint64][]segRef{}, lines: lines}
+	minX, minY := 1<<30, 1<<30
+	maxX, maxY := -(1 << 30), -(1 << 30)
+	totalRefs := 0
 	for li, l := range lines {
 		for si := 1; si < len(l.Pts); si++ {
 			a, b := l.Pts[si-1], l.Pts[si]
 			g.eachCell(a, b, func(c [2]int) {
-				g.cells[packCell(c[0], c[1])] = append(g.cells[packCell(c[0], c[1])], segRef{li, si})
+				k := packCell(c[0], c[1])
+				g.cells[k] = append(g.cells[k], segRef{li, si})
+				if c[0] < minX {
+					minX = c[0]
+				}
+				if c[0] > maxX {
+					maxX = c[0]
+				}
+				if c[1] < minY {
+					minY = c[1]
+				}
+				if c[1] > maxY {
+					maxY = c[1]
+				}
+				totalRefs++
 			})
 		}
 	}
+	if totalRefs > 0 {
+		nx := maxX - minX + 1
+		ny := maxY - minY + 1
+		if nx > 0 && ny > 0 && int64(nx)*int64(ny) <= 2_000_000 {
+			nc := nx * ny
+			counts := make([]int32, nc+1)
+			for k, refs := range g.cells {
+				cx := int(int32(k >> 32))
+				cy := int(int32(k))
+				counts[(cy-minY)*nx+(cx-minX)+1] = int32(len(refs))
+			}
+			for i := 1; i <= nc; i++ {
+				counts[i] += counts[i-1]
+			}
+			flatRefs := make([]segRef, totalRefs)
+			for k, refs := range g.cells {
+				cx := int(int32(k >> 32))
+				cy := int(int32(k))
+				off := counts[(cy-minY)*nx+(cx-minX)]
+				copy(flatRefs[off:], refs)
+			}
+			g.flat = true
+			g.minX, g.minY = minX, minY
+			g.nx, g.ny = nx, ny
+			g.cellStart = counts
+			g.flatRefs = flatRefs
+			g.cells = nil // release map memory
+		}
+	}
 	return g
+}
+
+func (g *Grid) cellRefs(cx, cy int) []segRef {
+	if g.flat {
+		ix := cx - g.minX
+		iy := cy - g.minY
+		if ix < 0 || ix >= g.nx || iy < 0 || iy >= g.ny {
+			return nil
+		}
+		idx := iy*g.nx + ix
+		s, e := g.cellStart[idx], g.cellStart[idx+1]
+		if s == e {
+			return nil
+		}
+		return g.flatRefs[s:e]
+	}
+	return g.cells[packCell(cx, cy)]
 }
 
 // packCell folds a cell coordinate into one map key: hashing a uint64 is
@@ -148,7 +220,7 @@ func (g *Grid) Near(p Pt, reach float64, fn func(line int)) {
 	k := g.key(p)
 	for dx := -r; dx <= r; dx++ {
 		for dy := -r; dy <= r; dy++ {
-			for _, ref := range g.cells[packCell(k[0]+dx, k[1]+dy)] {
+			for _, ref := range g.cellRefs(k[0]+dx, k[1]+dy) {
 				if sc.seen[ref.line] == sc.epoch {
 					continue
 				}
@@ -163,6 +235,105 @@ func (g *Grid) Near(p Pt, reach float64, fn func(line int)) {
 	nearPool.Put(sc)
 }
 
+type projHit struct {
+	line    int
+	best2   float64
+	bestSeg int
+	bestT   float64
+	bdx     float64
+	bdy     float64
+}
+
+type nearProjScratch struct {
+	seen  []uint32
+	slot  []int32
+	hits  []projHit
+	epoch uint32
+}
+
+var nearProjPool = sync.Pool{New: func() any { return new(nearProjScratch) }}
+
+// NearProject visits every distinct line passing filter with at least one
+// segment within reach of p, passing the exact closest projection (arc, dist)
+// among segments within reach. When a line's closest point is within reach,
+// the result is bit-identical to Line.ProjectArc(p) without scanning segments
+// outside the local grid cells.
+func (g *Grid) NearProject(p Pt, reach float64, filter func(line int) bool, fn func(line int, arc, dist float64)) {
+	sc := nearProjPool.Get().(*nearProjScratch)
+	n := len(g.lines)
+	if len(sc.seen) < n {
+		sc.seen = make([]uint32, n)
+		sc.slot = make([]int32, n)
+		sc.epoch = 0
+	}
+	sc.epoch++
+	if sc.epoch == 0 {
+		clear(sc.seen)
+		sc.epoch = 1
+	}
+	epoch := sc.epoch
+	sc.hits = sc.hits[:0]
+	r2 := reach * reach
+	r2Hi := r2 * (1 + 1e-9)
+	// Exact radius: |floor(q/cell) - floor(p/cell)| <= ceil(|q-p|/cell) for all reals.
+	r := int(math.Ceil(reach / g.cell))
+	k := g.key(p)
+	for dx := -r; dx <= r; dx++ {
+		for dy := -r; dy <= r; dy++ {
+			for _, ref := range g.cellRefs(k[0]+dx, k[1]+dy) {
+				li := ref.line
+				if filter != nil && !filter(li) {
+					continue
+				}
+				l := g.lines[li]
+				a, b := l.Pts[ref.seg-1], l.Pts[ref.seg]
+				ab := b.Sub(a)
+				n2 := ab.Dot(ab)
+				t := 0.0
+				if n2 > 1e-18 {
+					t = math.Max(0, math.Min(1, p.Sub(a).Dot(ab)/n2))
+				}
+				q := a.Add(ab.Scale(t))
+				ddx, ddy := p.X-q.X, p.Y-q.Y
+				d2 := ddx*ddx + ddy*ddy
+				if d2 > r2Hi {
+					continue
+				}
+				if sc.seen[li] != epoch {
+					sc.seen[li] = epoch
+					sc.slot[li] = int32(len(sc.hits))
+					sc.hits = append(sc.hits, projHit{
+						line: li, best2: d2, bestSeg: ref.seg, bestT: t, bdx: ddx, bdy: ddy,
+					})
+				} else {
+					h := &sc.hits[sc.slot[li]]
+					if d2 < h.best2 || (d2 == h.best2 && ref.seg < h.bestSeg) {
+						h.best2 = d2
+						h.bestSeg = ref.seg
+						h.bestT = t
+						h.bdx = ddx
+						h.bdy = ddy
+					}
+				}
+			}
+		}
+	}
+	for i := range sc.hits {
+		h := &sc.hits[i]
+		d := math.Hypot(h.bdx, h.bdy)
+		if d > reach {
+			continue
+		}
+		l := g.lines[h.line]
+		si := h.bestSeg
+		a, b := l.Pts[si-1], l.Pts[si]
+		q := a.Add(b.Sub(a).Scale(h.bestT))
+		arc := l.arc[si-1] + a.Dist(q)
+		fn(h.line, arc, d)
+	}
+	nearProjPool.Put(sc)
+}
+
 // NearestDist returns the distance from p to the nearest indexed segment
 // within maxReach, or +Inf.
 func (g *Grid) NearestDist(p Pt, maxReach float64) float64 {
@@ -172,7 +343,7 @@ func (g *Grid) NearestDist(p Pt, maxReach float64) float64 {
 	k := g.key(p)
 	for dx := -r; dx <= r; dx++ {
 		for dy := -r; dy <= r; dy++ {
-			for _, ref := range g.cells[packCell(k[0]+dx, k[1]+dy)] {
+			for _, ref := range g.cellRefs(k[0]+dx, k[1]+dy) {
 				l := g.lines[ref.line]
 				d2, ddx, ddy := segDist2(p, l.Pts[ref.seg-1], l.Pts[ref.seg])
 				if d2 < best2 {

@@ -181,18 +181,18 @@ func Run(plan *Plan, o RunOpts) (*RunResult, error) {
 		}
 	}
 
-	var tasks []task
+	var feedTasks, groupTasks []task
 	for _, k := range plan.Standalone {
-		tasks = append(tasks, task{k, taskStandalone})
+		feedTasks = append(feedTasks, task{k, taskStandalone})
 	}
 	for _, k := range plan.Overlays {
-		tasks = append(tasks, task{k, taskOverlay})
+		feedTasks = append(feedTasks, task{k, taskOverlay})
 	}
 	for _, k := range plan.MemberPyramids {
-		tasks = append(tasks, task{k, taskMember})
+		feedTasks = append(feedTasks, task{k, taskMember})
 	}
 	for _, k := range plan.Groups {
-		tasks = append(tasks, task{k, taskGroup})
+		groupTasks = append(groupTasks, task{k, taskGroup})
 	}
 
 	var (
@@ -254,6 +254,17 @@ func Run(plan *Plan, o RunOpts) (*RunResult, error) {
 
 		logf("%s: chart (%s)", t.key, t.kind)
 		cmd := exec.Command(o.Portolan, append([]string{"chart"}, spec.Argv...)...)
+		// Partition CPUs across concurrent chart children so K×N goroutines
+		// don't oversubscribe cores, and skip debug sidecars during headless
+		// global sync builds.
+		childProcs := runtime.NumCPU() / jobs
+		if childProcs < 1 {
+			childProcs = 1
+		}
+		cmd.Env = append(os.Environ(),
+			fmt.Sprintf("GOMAXPROCS=%d", childProcs),
+			"PORTOLAN_NO_DEBUG=1",
+		)
 		// Only the last line is ever reported, so keep a bounded tail: a
 		// chatty multi-hour chart child used to have its entire output
 		// buffered in this process for the length of the build.
@@ -389,7 +400,11 @@ func Run(plan *Plan, o RunOpts) (*RunResult, error) {
 		}
 		wg.Wait()
 	}
-	pool(tasks)
+	// Run member/standalone feeds before groups so verifyGroup always compares
+	// a group build against freshly rebuilt member .geojson files instead of
+	// racing with concurrent member-pyramid rebuilds.
+	pool(feedTasks)
+	pool(groupTasks)
 	// wave 2: members restored by a dropped group. Their standalone
 	// builds usually still stand from before the group absorbed them, in
 	// which case the clean-skip catches them in milliseconds.

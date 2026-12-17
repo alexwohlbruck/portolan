@@ -292,18 +292,20 @@ func Build(tracks []Track, p Params) *Index {
 		score float64
 		pitch float64
 	}
-	var hots []hotSample
-	hotCells := map[[2]int]bool{}
-	var cand []int
-	for ti := range tracks {
+	perTrackHots := make([][]hotSample, len(tracks))
+	perTrackCells := make([][][2]int, len(tracks))
+	geo.ParFor(0, len(tracks), func(ti int) {
 		t := &tracks[ti]
 		total := t.Line.Len()
 		if total < 1e-9 {
-			continue
+			return
 		}
 		tagged := svcYard(t.Service)
 		n := int(math.Max(1, math.Round(total/sampleStepM)))
 		pitch := total / float64(n)
+		var cand []int
+		var localHots []hotSample
+		var localCells [][2]int
 		for k := 0; k < n; k++ {
 			s := (float64(k) + 0.5) * pitch
 			pt := t.Line.AtArc(s)
@@ -337,7 +339,7 @@ func Build(tracks []Track, p Params) *Index {
 			if score < p.Hot && !(tagged && score >= seedScore) {
 				continue
 			}
-			hots = append(hots, hotSample{ti, s, score, pitch})
+			localHots = append(localHots, hotSample{ti, s, score, pitch})
 			// Rasterize the sample's arc span so footprints have no gaps
 			// along the track; 8-connected dilation bridges the corners.
 			lo, hi := s-pitch/2, s+pitch/2
@@ -345,10 +347,24 @@ func Build(tracks []Track, p Params) *Index {
 				if a > hi {
 					a = hi
 				}
-				hotCells[cellKey(t.Line.AtArc(a))] = true
+				localCells = append(localCells, cellKey(t.Line.AtArc(a)))
 				if a >= hi {
 					break
 				}
+			}
+		}
+		if len(localHots) > 0 {
+			perTrackHots[ti] = localHots
+			perTrackCells[ti] = localCells
+		}
+	})
+	var hots []hotSample
+	hotCells := map[[2]int]bool{}
+	for ti := range tracks {
+		if len(perTrackHots[ti]) > 0 {
+			hots = append(hots, perTrackHots[ti]...)
+			for _, c := range perTrackCells[ti] {
+				hotCells[c] = true
 			}
 		}
 	}
@@ -452,16 +468,27 @@ func Build(tracks []Track, p Params) *Index {
 	// would miss) or when the density alone is unmistakable (peak beyond
 	// any revenue trunk, enough untagged mass — the unmapped freight
 	// complex). Lone sidings fail both.
-	var memberLines []*geo.Line
-	for ci, cells := range comps {
+	var keptComps []int
+	for ci := range comps {
 		st := &stats[ci]
 		keep := (st.tagM >= p.MinTagM && st.tagM+st.plainM >= p.MinMassM) ||
 			(st.peak >= p.PeakUntag && st.plainM >= p.MinMassM)
-		if !keep {
-			continue
+		if keep {
+			keptComps = append(keptComps, ci)
 		}
-		rid := int32(len(ix.regions))
-		r := &Region{ID: int(rid), Peak: st.peak}
+	}
+	type builtRegion struct {
+		r        *Region
+		tis      []int
+		interior [][2]int
+		bound    [][2]int
+	}
+	built := make([]builtRegion, len(keptComps))
+	geo.ParForAll(0, len(keptComps), func(ki int) {
+		ci := keptComps[ki]
+		cells := comps[ci]
+		st := &stats[ci]
+		r := &Region{ID: ki, Peak: st.peak}
 		lvls := make([]int, 0, len(st.lvl))
 		for l := range st.lvl {
 			lvls = append(lvls, l)
@@ -486,8 +513,6 @@ func Build(tracks []Track, p Params) *Index {
 		for _, ti := range tis {
 			r.WayIDs = append(r.WayIDs, tracks[ti].ID)
 			r.TrackLen += st.ways[ti]
-			ix.regionWay[tracks[ti].ID] = true
-			memberLines = append(memberLines, tracks[ti].Line)
 			l := tracks[ti].Line
 			total := l.Len()
 			pitch := total / math.Max(1, math.Round(total/sampleStepM))
@@ -551,9 +576,6 @@ func Build(tracks []Track, p Params) *Index {
 			}
 			return iks[i][1] < iks[j][1]
 		})
-		for _, c := range iks {
-			ix.cellRegion[c] = rid
-		}
 		bks := make([][2]int, 0, len(bound))
 		for c := range bound {
 			bks = append(bks, c)
@@ -564,12 +586,24 @@ func Build(tracks []Track, p Params) *Index {
 			}
 			return bks[i][1] < bks[j][1]
 		})
-		for _, c := range bks {
+		built[ki] = builtRegion{r: r, tis: tis, interior: iks, bound: bks}
+	})
+	var memberLines []*geo.Line
+	for ki, br := range built {
+		rid := int32(ki)
+		for _, ti := range br.tis {
+			ix.regionWay[tracks[ti].ID] = true
+			memberLines = append(memberLines, tracks[ti].Line)
+		}
+		for _, c := range br.interior {
+			ix.cellRegion[c] = rid
+		}
+		for _, c := range br.bound {
 			if _, taken := ix.boundary[c]; !taken {
 				ix.boundary[c] = rid
 			}
 		}
-		ix.regions = append(ix.regions, r)
+		ix.regions = append(ix.regions, br.r)
 	}
 	if len(memberLines) > 0 {
 		ix.memberGrid = geo.NewGrid(memberLines, 64)

@@ -126,16 +126,17 @@ func (ix *Index) buildEntrances(tracks []Track, eff []int) {
 		}
 	}
 
-	for ri, r := range ix.regions {
+	geo.ParForAll(0, len(ix.regions), func(ri int) {
+		r := ix.regions[ri]
 		if rings[ri] == nil {
-			continue
+			return
 		}
 		// r.Steel is NOT built from these pieces: the walk above is
 		// level-gated, so a region with members at mixed effective levels
 		// would draw almost none of its own track. Build sets it from
 		// every member way clipped to the ring (memberSteel).
 		if len(pieces[ri]) == 0 {
-			continue
+			return
 		}
 		g := buildYardGraph(tracks, pieces[ri])
 		ents, members := clusterEntrances(crossings[ri], rings[ri].Len(), tracks)
@@ -161,7 +162,7 @@ func (ix *Index) buildEntrances(tracks []Track, eff []int) {
 		anchors = append(anchors, tAnchors...)
 		r.Entrances = ents
 		r.Centerlines = buildCenterlines(g, ents, anchors, r.Steel, r.Outline)
-	}
+	})
 }
 
 // refineCrossing intersects the chord between two membership samples with

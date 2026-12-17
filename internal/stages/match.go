@@ -211,20 +211,41 @@ const admitAlone = 1000.0
 // three kilometres, so held to the long-chord rule it had no candidates
 // for most of its length and was bridged for 26 km over the track it
 // runs on.
+func patternLayerID(routeType int) uint8 {
+	switch mode.Of(routeType) {
+	case mode.Bus:
+		return 1
+	case mode.Ferry:
+		return 2
+	}
+	return 0
+}
+
 func (m *matcher) admittedClasses(patterns []gtfs.Pattern, frame geo.Frame) (admit, retyped map[string]map[string]bool) {
 	if wayRailClass == nil {
 		return nil, nil
 	}
 	const admitNear, step, chord = 15.0, 30.0, 600.0
-	out := map[string]map[string]bool{}
-	nativeRun := map[string]float64{}
-	for _, pat := range patterns {
+	type patAdmit struct {
+		routeID   string
+		nativeRun float64
+		alone     map[string]float64
+	}
+	perPat := make([]patAdmit, len(patterns))
+	pieceLayer := m.g.pieceLayer
+	pieceClass := m.g.pieceClass
+	geo.ParForAll(0, len(patterns), func(pi int) {
+		pat := patterns[pi]
 		if len(pat.Shape) < 2 {
-			continue
+			return
 		}
-		wantLayer := patternLayer(pat.Route.Type)
+		wantLayer := patternLayerID(pat.Route.Type)
 		alone := map[string]float64{}
+		var nativeRun float64
 		prev := frame.ToXY(pat.Shape[0])
+		layerFilter := func(piece int) bool {
+			return pieceLayer[piece] == wantLayer
+		}
 		for _, ll := range pat.Shape[1:] {
 			cur := frame.ToXY(ll)
 			d := prev.Dist(cur)
@@ -233,23 +254,17 @@ func (m *matcher) admittedClasses(patterns []gtfs.Pattern, frame geo.Frame) (adm
 				continue
 			}
 			n := int(math.Ceil(d / step))
+			segStep := d / float64(n)
 			for k := 0; k < n; k++ {
 				t := (float64(k) + 0.5) / float64(n)
 				q := geo.Pt{X: prev.X + (cur.X-prev.X)*t, Y: prev.Y + (cur.Y-prev.Y)*t}
 				native := false
 				best, bestD := "", admitNear
-				m.g.grid.Near(q, m.p.Reach, func(piece int) {
+				m.g.grid.NearProject(q, m.p.Reach, layerFilter, func(piece int, _, pd float64) {
 					if native {
 						return
 					}
-					cls := wayRailClass[m.g.edges[2*piece].Way]
-					if wayLayer(cls) != wantLayer {
-						return
-					}
-					_, pd := m.g.pieces[piece].ProjectArc(q)
-					if pd > m.p.Reach {
-						return
-					}
+					cls := pieceClass[piece]
 					if classCompat(pat.Route.Type, cls) {
 						native = true
 						return
@@ -259,24 +274,33 @@ func (m *matcher) admittedClasses(patterns []gtfs.Pattern, frame geo.Frame) (adm
 					}
 				})
 				if native {
-					nativeRun[pat.Route.ID] += d / float64(n)
+					nativeRun += segStep
 				} else if best != "" {
-					alone[best] += d / float64(n)
+					alone[best] += segStep
 				}
 			}
 			prev = cur
 		}
-		for cls, run := range alone {
+		perPat[pi] = patAdmit{routeID: pat.Route.ID, nativeRun: nativeRun, alone: alone}
+	})
+	out := map[string]map[string]bool{}
+	nativeRun := map[string]float64{}
+	for _, r := range perPat {
+		if r.routeID == "" {
+			continue
+		}
+		nativeRun[r.routeID] += r.nativeRun
+		for cls, run := range r.alone {
 			if run < admitAlone {
 				continue
 			}
-			if out[pat.Route.ID] == nil {
-				out[pat.Route.ID] = map[string]bool{}
+			if out[r.routeID] == nil {
+				out[r.routeID] = map[string]bool{}
 				if dbgMatch {
-					println("ADMIT", pat.Route.ID, cls, int(run), "m")
+					println("ADMIT", r.routeID, cls, int(run), "m")
 				}
 			}
-			out[pat.Route.ID][cls] = true
+			out[r.routeID][cls] = true
 		}
 	}
 	retyped = map[string]map[string]bool{}
@@ -431,10 +455,17 @@ func Match(patterns []gtfs.Pattern, ways []bundle.Track, frame geo.Frame) ([]Pat
 	p := defaultMatchParams()
 
 	m := &matcher{g: g, p: p,
-		usedBy:    map[int]map[string]bool{},
-		usedColor: map[int]map[string]bool{},
-		walks:     map[[2]int]walkRes{},
-		fwdWalks:  map[[2]int]walkRes{}}
+		usedBy:       map[int]map[string]bool{},
+		usedColor:    map[int]map[string]bool{},
+		walks:        map[[2]int]walkRes{},
+		fwdWalks:     map[[2]int]walkRes{},
+		reach:        make([][]reachEdge, len(g.edges)),
+		reachBuilt:   make([]bool, len(g.edges)),
+		candSlot:     make([]int, len(g.edges)),
+		candStamp:    make([]uint32, len(g.edges)),
+		bonusVal:     make([]float64, len(g.pieces)),
+		bonusStamp:   make([]uint32, len(g.pieces)),
+	}
 
 	// Every shape is measured against the network before anything matches:
 	// a distrusted shape (see Distrust) may not serve as gap-bridging
@@ -442,14 +473,12 @@ func Match(patterns []gtfs.Pattern, ways []bundle.Track, frame geo.Frame) ([]Pat
 	// Runner's road-traced shape turned Stockton–Modesto into 15 km
 	// straight chords while three honest siblings rode the BNSF beside it.
 	off := make([]float64, len(patterns))
-	for i := range patterns {
-		off[i] = m.offNetworkFrac(patterns[i], frame)
-	}
-	detour := detourShapes(patterns, frame)
 	holed := make([]bool, len(patterns))
-	for i := range patterns {
+	geo.ParForAll(0, len(patterns), func(i int) {
+		off[i] = m.offNetworkFrac(patterns[i], frame)
 		holed[i] = m.holedShape(patterns[i], frame)
-	}
+	})
+	detour := detourShapes(patterns, frame)
 	trusted := func(i int) bool { return off[i] <= p.Distrust && !detour[i] && !holed[i] }
 	m.admit, m.retyped = m.admittedClasses(patterns, frame)
 
@@ -476,13 +505,73 @@ func Match(patterns []gtfs.Pattern, ways []bundle.Track, frame geo.Frame) ([]Pat
 	})
 
 	m.piers = ferryPiers(patterns, frame)
+
+	// Pipelined bounded-memory precomputation: workers prepare upcoming
+	// trusted non-ferry patterns in `order` while the main goroutine runs
+	// Viterbi + assemble on the current pattern. Keeping only a small window
+	// (2*nw patterns) live keeps candidate buffers hot in L3 cache and
+	// recycles backing arrays to avoid page-fault / madvise storms.
+	nw := runtime.GOMAXPROCS(0)
+	if nw < 1 {
+		nw = 1
+	}
+	winSize := nw * 2
+	if winSize > len(order) {
+		winSize = len(order)
+	}
+	candPool := make(chan []candidate, winSize+2)
+	type prepSlot struct {
+		done chan struct{}
+		pre  *preparedPat
+	}
+	slots := make([]prepSlot, len(order))
+	for pos := range order {
+		slots[pos].done = make(chan struct{})
+	}
+	workCh := make(chan int, winSize)
+	var prepWG sync.WaitGroup
+	for w := 0; w < nw; w++ {
+		prepWG.Add(1)
+		go func() {
+			defer prepWG.Done()
+			sc := emitScratch{near: make([]emitPC, 0, 64), part: make([]emitPC, 0, 64)}
+			for pos := range workCh {
+				oi := order[pos]
+				if trusted(oi) && mode.Of(patterns[oi].Route.Type) != mode.Ferry {
+					var buf []candidate
+					select {
+					case buf = <-candPool:
+						buf = buf[:0]
+					default:
+					}
+					slots[pos].pre = m.preparePat(patterns[oi], frame, nil, buf, &sc)
+				}
+				close(slots[pos].done)
+			}
+		}()
+	}
+	enq := 0
+	enqueueMore := func() {
+		for enq < len(order) && enq-0 < winSize {
+			workCh <- enq
+			enq++
+		}
+	}
+	enqueueMore()
+
 	var out []Path
 	var laid []Path // trusted patterns' paths — the guide pool
-	for _, oi := range order {
+	for pos, oi := range order {
+		// Keep the worker pipeline fed up to winSize ahead of pos.
+		for enq < len(order) && enq-pos < winSize {
+			workCh <- enq
+			enq++
+		}
+		<-slots[pos].done
+		pre := slots[pos].pre
+		slots[pos].pre = nil
+
 		pat := patterns[oi]
-		// ferries match the seaway layer (OSM route=ferry lanes) like
-		// everything else; where the harbor has no mapped lane the gap
-		// machinery chords the crossing exactly as the old bypass did.
 		var guide []geo.Pt
 		var guideID string
 		if !trusted(oi) {
@@ -497,7 +586,13 @@ func Match(patterns []gtfs.Pattern, ways []bundle.Track, frame geo.Frame) ([]Pat
 			path, ok = m.routeFerry(pat, frame)
 		}
 		if !ok {
-			path, ok = m.matchOne(pat, frame, guide)
+			path, ok = m.matchOnePrepared(pat, frame, guide, pre)
+		}
+		if pre != nil && cap(pre.candBuf) > 0 {
+			select {
+			case candPool <- pre.candBuf[:0]:
+			default:
+			}
 		}
 		if !ok {
 			continue
@@ -508,6 +603,8 @@ func Match(patterns []gtfs.Pattern, ways []bundle.Track, frame geo.Frame) ([]Pat
 		}
 		out = append(out, path)
 	}
+	close(workCh)
+	prepWG.Wait()
 	return out, nil
 }
 
@@ -629,9 +726,7 @@ func (m *matcher) holedShape(pat gtfs.Pattern, frame geo.Frame) bool {
 					wayLayer(wayRailClass[m.g.edges[2*piece].Way]) != wantLayer {
 					return
 				}
-				if _, dd := m.g.pieces[piece].ProjectArc(q); dd <= m.p.Reach {
-					near = true
-				}
+				near = true
 			})
 			if !near {
 				bare++
@@ -682,9 +777,7 @@ func (m *matcher) offNetworkFrac(pat gtfs.Pattern, frame geo.Frame) float64 {
 				wayLayer(wayRailClass[m.g.edges[2*piece].Way]) != wantLayer {
 				return
 			}
-			if _, d := m.g.pieces[piece].ProjectArc(q); d <= m.p.Reach {
-				near = true
-			}
+			near = true
 		})
 		total += w
 		if !near {
@@ -759,6 +852,14 @@ func guideBetween(pat gtfs.Pattern, laid []Path, a, b geo.Pt) ([]geo.Pt, string)
 	return pts, donor.Pattern.ShapeID
 }
 
+type reachEdge struct {
+	to           int
+	costTurn     float64 // cost when turns[i] == true (reversals allowed)
+	viaLenTurn   float64
+	costNoTurn   float64 // cost when turns[i] == false (reversal-free or +unshapedReversePen)
+	viaLenNoTurn float64
+}
+
 type matcher struct {
 	g         *trackGraph
 	p         matchParams
@@ -767,13 +868,37 @@ type matcher struct {
 	walks     map[[2]int]walkRes
 	fwdWalks  map[[2]int]walkRes // reversal-free walks, where they differ
 	ws        walkScratch        // walk() is serial (Viterbi + assemble): safe to reuse
+	// per-source single-source bounded Dijkstra cache: replaces O(|prevs|*|cands|)
+	// map[[2]int]walkRes lookups and unreachable-pair Dijkstras in Viterbi.
+	reach      [][]reachEdge
+	reachBuilt []bool
+	// arrival scratch for walkAllFrom
+	arrStamp   []uint32
+	arrEpoch   uint32
+	arrCost    []float64
+	arrViaLen  []float64
+	arrRev     []bool
+	arrTouched []int
+	// forward-push Viterbi scratch (reused across samples & patterns)
+	candSlot   []int
+	candStamp  []uint32
+	candEpoch  uint32
+	bonusVal   []float64
+	bonusStamp []uint32
+	bonusEpoch uint32
+	dpPrevFlat []int32
+	dpPrevRows [][]int32
+	prevCost   []float64
+	curCost    []float64
+	bestCost   []float64
+	bestPrev   []int
 	// admit: route id → track classes the route rides beyond those its
 	// GTFS type implies (see admittedClasses)
 	admit map[string]map[string]bool
 	// retyped: the subset of admit whose route has no native track at
 	// all — the feed mistyped it, and the admitted class is its own
 	retyped map[string]map[string]bool
-	piers     []geo.Pt    // every ferry stop of the feed (ferryPiers)
+	piers   []geo.Pt // every ferry stop of the feed (ferryPiers)
 }
 
 // walkScratch replaces walk()'s per-call map and slice allocations with
@@ -808,29 +933,24 @@ type candidate struct {
 	arc  float64 // where the sample projects along the edge, in riding direction
 }
 
-// emitSample computes one sample's candidate list and gap emission — the
-// body of the old per-sample loop, verbatim. It reads only immutable state
-// (graph, grid, params, usedBy/usedColor between assembles) and writes
-// only its own index, so samples run concurrently with identical results.
+type emitPC struct {
+	piece int
+	d     float64
+	arc   float64
+}
+
+type emitScratch struct {
+	near []emitPC
+	part []emitPC
+}
+
+// emitSample computes one sample's candidate list and gap emission.
 func (m *matcher) emitSample(pat gtfs.Pattern, q geo.Pt, i int, shape *geo.Line,
 	shapeArc func(int) float64, sampleConf func(float64) (float64, float64, float64),
-	cands [][]candidate, gapEmit []float64) {
+	cands [][]candidate, candBuf *[]candidate, gapEmit []float64, sc *emitScratch) {
 
 	tan := shape.TangentAtArc(shapeArc(i), 15)
 	w, spread, seg := sampleConf(shapeArc(i))
-	// a sample on a chord this long is barely an observation — the shape
-	// writer had NOTHING here (pfaedle leaves km-scale holes where its own
-	// match fails: the Met's fast section wrote a 7 km chord from Wembley
-	// Park to West Hampstead). On such a chord only COMPATIBLE-class track
-	// may guide the match: the Met chord crossed the Dudden Hill freight
-	// line, and with no subway within reach the wrong-class track rode
-	// penalty-free, closed the gap gate, and FORCED the DP onto a triangle
-	// no train runs. A length-only bar is wrong the other way — the A's
-	// 5.3 km chord over Jamaica Bay has its own subway trestle directly
-	// beneath it, and barring candidates there broke the Rockaways.
-	// Incompatible pieces are dropped, and where nothing compatible is
-	// near, GAP opens and the flanked-gap walk in assemble rides the real
-	// graph between the committed anchors.
 	const chordBar = 1000.0
 	const chordAlign = 0.8 // cos 37°
 	longChord := seg > chordBar
@@ -839,37 +959,35 @@ func (m *matcher) emitSample(pat gtfs.Pattern, q geo.Pt, i int, shape *geo.Line,
 		reach += spread
 		maxCand += 8
 	}
-	type pc struct {
-		piece int
-		d     float64
-		arc   float64
-	}
-	// hard street/rail bucket BEFORE the nearest-N cut: streets and rails
-	// are disjoint layers — a bus never rides steel and a train never
-	// rides asphalt — and in Manhattan the streets above every subway
-	// line flooded the 14 nearest-candidate slots, crowding the actual
-	// track out of the set (the MaxCand saturation failure, this time at
-	// city scale). The soft classPen stays for judgment calls WITHIN the
-	// rail family; the bucket is for layers that never mix.
-	wantLayer := patternLayer(pat.Route.Type)
-	var near []pc
-	m.g.grid.Near(q, reach, func(piece int) {
-		if wayRailClass != nil &&
-			wayLayer(wayRailClass[m.g.edges[2*piece].Way]) != wantLayer {
-			return
+	wantLayer := patternLayerID(pat.Route.Type)
+	near := sc.near[:0]
+	var layerFilter func(int) bool
+	if wayRailClass != nil {
+		pieceLayer := m.g.pieceLayer
+		layerFilter = func(piece int) bool {
+			return pieceLayer[piece] == wantLayer
 		}
-		arc, d := m.g.pieces[piece].ProjectArc(q)
-		near = append(near, pc{piece, d, arc})
+	}
+	m.g.grid.NearProject(q, reach, layerFilter, func(piece int, arc, d float64) {
+		near = append(near, emitPC{piece, d, arc})
 	})
-	sort.Slice(near, func(a, b int) bool { return near[a].d < near[b].d })
+	sc.near = near
+	// Insertion sort for small near slices; sort.Slice for larger.
+	if len(near) <= 32 {
+		for a := 1; a < len(near); a++ {
+			v := near[a]
+			b := a - 1
+			for b >= 0 && near[b].d > v.d {
+				near[b+1] = near[b]
+				b--
+			}
+			near[b+1] = v
+		}
+	} else {
+		sort.Slice(near, func(a, b int) bool { return near[a].d < near[b].d })
+	}
 	if len(near) > maxCand {
-		// Yard steel must not saturate the candidate slots: at a terminal
-		// ladder dozens of yard pieces sit nearer the shape than the
-		// running track — the MaxCand saturation failure again, in steel.
-		// Stable partition of the already-sorted slice: running track
-		// first, yard steel after, each half in distance order — so yard
-		// steel stays representable wherever it is the ONLY steel.
-		part := make([]pc, 0, len(near))
+		part := sc.part[:0]
 		for _, c := range near {
 			if !m.g.isYard[2*c.piece] {
 				part = append(part, c)
@@ -880,95 +998,56 @@ func (m *matcher) emitSample(pat gtfs.Pattern, q geo.Pt, i int, shape *geo.Line,
 				part = append(part, c)
 			}
 		}
+		sc.part = part
 		near = part[:maxCand]
 	}
+	pieceClass := m.g.pieceClass
 	hasCompat := false
 	if wayRailClass != nil {
 		for _, c := range near {
-			if m.compat(pat, wayRailClass[m.g.edges[2*c.piece].Way]) {
+			if m.compat(pat, pieceClass[c.piece]) {
 				hasCompat = true
 				break
 			}
 		}
 	}
 	usable := false
+	start := len(*candBuf)
 	for _, c := range near {
-		// on a long chord the usual leniency (no compatible track near →
-		// everything rides at uniform cost) inverts into a trap: strict
-		// class only, or nothing — GAP + the flanked walk beat guessing
+		cls := pieceClass[c.piece]
 		if longChord && wayRailClass != nil &&
-			!classCompat(pat.Route.Type, wayRailClass[m.g.edges[2*c.piece].Way]) &&
-			!m.retyped[pat.Route.ID][wayRailClass[m.g.edges[2*c.piece].Way]] {
+			!classCompat(pat.Route.Type, cls) &&
+			!m.retyped[pat.Route.ID][cls] {
 			continue
 		}
-		compat := !hasCompat ||
-			m.compat(pat, wayRailClass[m.g.edges[2*c.piece].Way])
-		// The no-compatible-track leniency is for a route whose own
-		// class is simply mapped as another; it is not a licence to ride
-		// whatever steel lies within reach. Track of a class the route
-		// has never been seen on must be close enough to BE the route's
-		// track: Toronto's 507 shuttle runs along The Queensway beside
-		// the Lakeshore West main line, and with no tram track near, the
-		// streetcar was put on the railway for 900 m.
+		compat := !hasCompat || m.compat(pat, cls)
 		if !hasCompat && wayRailClass != nil && c.d > m.p.GapFree &&
-			!m.compat(pat, wayRailClass[m.g.edges[2*c.piece].Way]) {
+			!m.compat(pat, cls) {
 			continue
 		}
 		ptan := m.g.pieces[c.piece].TangentAtArc(c.arc, 10)
 		dot := ptan.Dot(tan)
-		// and on a long chord, only track running the chord's way. The
-		// chord says where the route is going, not where it is; track it
-		// merely crosses is not a place the train is. Berlin's S15 to
-		// Westhafen is published as one 2 km line from Hauptbahnhof, and
-		// the match hopped across every yard road and ring track under
-		// it — a zigzag of bridges. With the crossings gone the chord is
-		// one gap, and the walk between its ends rides the real curve.
 		if longChord && math.Abs(dot) < chordAlign {
 			continue
 		}
 		if compat && c.d < m.p.GapFree && math.Abs(dot) >= 0.5 {
 			usable = true
 		}
-		bonus := 0.0
-		switch {
-		case wantLayer == "street":
-			// No convergence pull on streets. It exists so a rail
-			// corridor's routes land on one track; a road beside an
-			// expressway is a different road, and the pull of every local
-			// bus laid on a service road dragged express buses off the
-			// expressway they ride, onto a road that never meets its ramp.
-		case m.usedBy[c.piece][pat.Route.ID]:
-			bonus = m.p.BonusRoute
-		case m.usedColor[c.piece][pat.Route.Color]:
-			bonus = m.p.BonusColor
-		case len(m.usedBy[c.piece]) > 0:
-			bonus = m.p.BonusOther
+		pen := 0.0
+		if !compat {
+			pen = classPen
 		}
-		for dir := 0; dir <= 1; dir++ {
-			dd := dot
-			if dir == 1 {
-				dd = -dd
-			}
-			e := 2*c.piece + dir
-			pen := 0.0
-			if !compat {
-				pen = classPen
-			}
-			if m.g.isYard[2*c.piece] {
-				pen += m.p.YardEmit
-			}
-			// the class penalty stays OUTSIDE the confidence weight: an
-			// incompatible rail class is a hard fact about the steel, not a
-			// positional observation. Scaled by w, a sparse-shape chord
-			// (w=0.05) made riding a freight line nearly free while the true
-			// corridor 300 m away still paid distance — the Met triangled
-			// over the Dudden Hill loop wherever its shape had a hole.
-			arc := c.arc
-			if dir == 1 {
-				arc = m.g.pieces[c.piece].Len() - c.arc
-			}
-			cands[i] = append(cands[i], candidate{e, w*(c.d+m.p.WHead*(1-dd)) + pen - bonus, arc})
+		if m.g.isYard[2*c.piece] {
+			pen += m.p.YardEmit
 		}
+		pLen := m.g.pieces[c.piece].Len()
+		*candBuf = append(*candBuf,
+			candidate{2 * c.piece, w*(c.d+m.p.WHead*(1-dot)) + pen, c.arc},
+			candidate{2*c.piece + 1, w*(c.d+m.p.WHead*(1+dot)) + pen, pLen - c.arc},
+		)
+	}
+	if len(*candBuf) > start {
+		cands[i] = (*candBuf)[start:len(*candBuf):len(*candBuf)]
 	}
 	gapEmit[i] = barredGap
 	if !usable {
@@ -976,11 +1055,19 @@ func (m *matcher) emitSample(pat gtfs.Pattern, q geo.Pt, i int, shape *geo.Line,
 	}
 }
 
-// matchOne matches one pattern. A non-empty guide replaces the pattern's
-// own shape as the DP's observation sequence (guideFor: an honest
-// sibling's already-matched path); the pattern's stops, service and
-// terminals are untouched — only the geometry the match chases changes.
-func (m *matcher) matchOne(pat gtfs.Pattern, frame geo.Frame, guide []geo.Pt) (Path, bool) {
+type preparedPat struct {
+	shape   *geo.Line
+	n       int
+	cands   [][]candidate
+	candBuf []candidate
+	gapEmit []float64
+	reach   []float64
+	turns   []bool
+}
+
+// preparePat computes all purely geometric, order-independent per-sample tables
+// for one pattern (candidates without convergence bonus, gapEmit, reach, turns).
+func (m *matcher) preparePat(pat gtfs.Pattern, frame geo.Frame, guide []geo.Pt, candBuf []candidate, sc *emitScratch) *preparedPat {
 	pts := guide
 	if len(pts) < 2 {
 		pts = make([]geo.Pt, len(pat.Shape))
@@ -990,7 +1077,7 @@ func (m *matcher) matchOne(pat gtfs.Pattern, frame geo.Frame, guide []geo.Pt) (P
 	}
 	shape := geo.NewLine(pts)
 	if shape.Len() < 2*m.p.SampleDs {
-		return Path{}, false
+		return nil
 	}
 	ds := m.p.SampleDs
 	if m.p.MaxSamples > 0 {
@@ -1002,24 +1089,11 @@ func (m *matcher) matchOne(pat gtfs.Pattern, frame geo.Frame, guide []geo.Pt) (P
 	n := len(samples)
 	shapeArc := func(i int) float64 { return shape.Len() * float64(i) / float64(n-1) }
 
-	// Positional confidence per sample: a sample interpolated on a long
-	// chord between sparse shape vertices is a guess, not a survey — the
-	// chord cuts corners and can pass nearer a DIFFERENT line's track than
-	// the one actually ridden (an 800 m gap in the R's shape put its chord
-	// within reach of the Lexington line and dragged the match two blocks
-	// east). Down-weighting those emissions makes the DP ride graph
-	// connectivity through sparse stretches instead of chasing chords.
 	vertArc := make([]float64, len(pts))
 	for i := 1; i < len(pts); i++ {
 		vertArc[i] = vertArc[i-1] + pts[i].Dist(pts[i-1])
 	}
-	const denseSpacing = 60.0 // vertex spacing at which a shape is trusted
-	// weight: how much this sample's position can be trusted (1 = fully);
-	// spread: its positional uncertainty — half the chord it sits on. The
-	// candidate reach grows by the spread, because the track really ridden
-	// can be a whole block away from a chord (the R's sparse vertices sat
-	// on the Lexington's street; Broadway was outside a fixed 90 m reach,
-	// leaving the wrong line as the only representable choice).
+	const denseSpacing = 60.0
 	sampleConf := func(arc float64) (weight, spread, seg float64) {
 		lo, hi := 0, len(vertArc)-1
 		for lo+1 < hi {
@@ -1037,63 +1111,21 @@ func (m *matcher) matchOne(pat gtfs.Pattern, frame geo.Frame, guide []geo.Pt) (P
 		return math.Max(0.05, denseSpacing/seg), math.Min(400, seg/2), seg
 	}
 
-	// candidates + emissions per sample; the gap gate closes wherever a
-	// usable (near, heading-aligned) track exists — GAP is for missing
-	// track, never a way to jump between parallel paths
-	// Per-sample work is independent and side-effect-free: usedBy/usedColor
-	// are only written by assemble AFTER the whole pattern resolves, the
-	// graph and grid are immutable here, and every result lands by index —
-	// so the samples fan out across workers with bit-identical results.
 	cands := make([][]candidate, n)
+	wantCap := n * min(m.p.MaxCand*2, 28)
+	if cap(candBuf) < wantCap {
+		candBuf = make([]candidate, 0, wantCap)
+	} else {
+		candBuf = candBuf[:0]
+	}
 	gapEmit := make([]float64, n)
-	var wg sync.WaitGroup
-	nw := runtime.NumCPU()
-	if nw > n {
-		nw = n
+	if sc == nil {
+		sc = &emitScratch{near: make([]emitPC, 0, 64), part: make([]emitPC, 0, 64)}
 	}
-	for wk := 0; wk < nw; wk++ {
-		wg.Add(1)
-		go func(wk int) {
-			defer wg.Done()
-			for i := wk; i < n; i += nw {
-				m.emitSample(pat, samples[i], i, shape, shapeArc, sampleConf, cands, gapEmit)
-			}
-		}(wk)
-	}
-	wg.Wait()
-
-	// PORTOLAN_DBGM2=<route>:<shape> dumps the emission table for ONE
-	// pattern — the way to see WHY a stretch went to GAP instead of
-	// theorizing about it. Debug family (PORTOLAN_DBG*).
-	if want := dbgMatch2; want != "" &&
-		want == pat.Route.ID+":"+pat.ShapeID {
-		for i := 0; i < n; i++ {
-			best := math.Inf(1)
-			for _, c := range cands[i] {
-				if c.emit < best {
-					best = c.emit
-				}
-			}
-			_, spread, seg := sampleConf(shapeArc(i))
-			println("EMIT", i, "cands", len(cands[i]),
-				"best", int(best), "gap", int(gapEmit[i]),
-				"spread", int(spread), "chord", int(seg))
-		}
+	for i := 0; i < n; i++ {
+		m.emitSample(pat, samples[i], i, shape, shapeArc, sampleConf, cands, &candBuf, gapEmit, sc)
 	}
 
-	// Viterbi. dp rows are DENSE — one slot per candidate plus a final
-	// gap slot — because a sample's states are exactly its candidate
-	// edges (unique: distinct pieces × two directions) plus GAP. The
-	// per-sample map this replaces was 20 000 live maps on an intercity
-	// pattern. An unreached slot keeps cost +Inf, which is inert in
-	// every comparison below, exactly as absence from the map was.
-	type cell struct {
-		cost float64
-		prev int // state at the previous sample
-	}
-	// reach[i]: the most track one step into sample i may ride — the walk
-	// budget, the shape's own advance, and for a sample on a sparse chord
-	// the chord it could sit anywhere along (see unsupported).
 	reach := make([]float64, n)
 	for i := 1; i < n; i++ {
 		reach[i] = m.p.MaxWalk + shape.Len()/float64(n-1)
@@ -1103,11 +1135,6 @@ func (m *matcher) matchOne(pat gtfs.Pattern, frame geo.Frame, guide []geo.Pt) (P
 			}
 		}
 	}
-	// turns[i]: the shape itself doubles back somewhere around the step
-	// into sample i — the only place a walk may change ends at its
-	// ordinary price (see step). A window, not the one step: the
-	// DP commits the reversal where the pieces meet, a sample or two
-	// either side of where the shape's own cusp happens to fall.
 	const turnWin = 3
 	tans := make([]geo.Pt, n)
 	for i := range tans {
@@ -1125,96 +1152,325 @@ func (m *matcher) matchOne(pat gtfs.Pattern, frame geo.Frame, guide []geo.Pt) (P
 			}
 		}
 	}
+	return &preparedPat{shape: shape, n: n, cands: cands, candBuf: candBuf, gapEmit: gapEmit, reach: reach, turns: turns}
+}
+
+// matchOne matches one pattern. A non-empty guide replaces the pattern's
+// own shape as the DP's observation sequence (guideFor: an honest
+// sibling's already-matched path); the pattern's stops, service and
+// terminals are untouched — only the geometry the match chases changes.
+func (m *matcher) matchOne(pat gtfs.Pattern, frame geo.Frame, guide []geo.Pt) (Path, bool) {
+	return m.matchOnePrepared(pat, frame, guide, nil)
+}
+
+func (m *matcher) matchOnePrepared(pat gtfs.Pattern, frame geo.Frame, guide []geo.Pt, pre *preparedPat) (Path, bool) {
+	if pre == nil {
+		pre = m.preparePat(pat, frame, guide, nil, nil)
+		if pre == nil {
+			return Path{}, false
+		}
+	}
+	shape := pre.shape
+	n := pre.n
+	cands := pre.cands
+	gapEmit := pre.gapEmit
+	reach := pre.reach
+	turns := pre.turns
+	shapeArc := func(i int) float64 { return shape.Len() * float64(i) / float64(n-1) }
+
+	// Apply convergence bonus from already-matched patterns.
+	// Cache bonus per distinct piece for this pattern (typically ~150 pieces
+	// instead of ~40,000 candidate entries) to avoid repeated nested map lookups.
+	wantLayer := patternLayer(pat.Route.Type)
+	if wantLayer != "street" && len(m.usedBy) > 0 {
+		rid, col := pat.Route.ID, pat.Route.Color
+		m.bonusEpoch++
+		if m.bonusEpoch == 0 {
+			clear(m.bonusStamp)
+			m.bonusEpoch = 1
+		}
+		bEpoch := m.bonusEpoch
+		bStamp := m.bonusStamp
+		bVal := m.bonusVal
+		for i := 0; i < n; i++ {
+			row := cands[i]
+			for j := range row {
+				piece := row[j].edge >> 1
+				var bonus float64
+				if bStamp[piece] == bEpoch {
+					bonus = bVal[piece]
+				} else {
+					bStamp[piece] = bEpoch
+					if ub := m.usedBy[piece]; len(ub) > 0 {
+						if ub[rid] {
+							bonus = m.p.BonusRoute
+						} else if m.usedColor[piece][col] {
+							bonus = m.p.BonusColor
+						} else {
+							bonus = m.p.BonusOther
+						}
+					}
+					bVal[piece] = bonus
+				}
+				row[j].emit -= bonus
+			}
+		}
+	}
+
+	// PORTOLAN_DBGM2=<route>:<shape> dumps the emission table for ONE
+	// pattern — the way to see WHY a stretch went to GAP instead of
+	// theorizing about it. Debug family (PORTOLAN_DBG*).
+	if want := dbgMatch2; want != "" &&
+		want == pat.Route.ID+":"+pat.ShapeID {
+		for i := 0; i < n; i++ {
+			best := math.Inf(1)
+			for _, c := range cands[i] {
+				if c.emit < best {
+					best = c.emit
+				}
+			}
+			println("EMIT", i, "cands", len(cands[i]),
+				"best", int(best), "gap", int(gapEmit[i]))
+		}
+	}
+
+	// Viterbi with compact 4-byte-per-slot backtrack table (dpPrevFlat) and
+	// L1-resident ping-pong cost rows (prevCost/curCost) + forward-push over
+	// per-source bounded Dijkstra reachability lists (zero map lookups).
+	totalSlots := 0
+	maxRow := 0
+	for i := 0; i < n; i++ {
+		sz := len(cands[i]) + 1
+		totalSlots += sz
+		if sz > maxRow {
+			maxRow = sz
+		}
+	}
+	if cap(m.dpPrevFlat) < totalSlots {
+		m.dpPrevFlat = make([]int32, totalSlots)
+	} else {
+		m.dpPrevFlat = m.dpPrevFlat[:totalSlots]
+	}
+	if cap(m.dpPrevRows) < n {
+		m.dpPrevRows = make([][]int32, n)
+	} else {
+		m.dpPrevRows = m.dpPrevRows[:n]
+	}
+	dpPrev := m.dpPrevRows
+	off := 0
+	for i := 0; i < n; i++ {
+		sz := len(cands[i]) + 1
+		dpPrev[i] = m.dpPrevFlat[off : off+sz]
+		off += sz
+	}
+	if cap(m.prevCost) < maxRow {
+		m.prevCost = make([]float64, maxRow)
+		m.curCost = make([]float64, maxRow)
+	}
+	prevCost := m.prevCost[:len(cands[0])+1]
+	curCost := m.curCost
 	stateOf := func(i, slot int) int {
 		if slot < len(cands[i]) {
 			return cands[i][slot].edge
 		}
 		return gapState
 	}
-	dp := make([][]cell, n)
-	mkRow := func(i int) []cell {
-		row := make([]cell, len(cands[i])+1)
-		for j := range row {
-			row[j] = cell{math.Inf(1), gapState}
-		}
-		return row
-	}
-	dp[0] = mkRow(0)
-	dp[0][len(cands[0])] = cell{gapEmit[0], gapState}
+	prevCost[len(cands[0])] = gapEmit[0]
+	dpPrev[0][len(cands[0])] = gapState
 	for j, c := range cands[0] {
-		dp[0][j] = cell{c.emit, gapState}
+		prevCost[j] = c.emit
+		dpPrev[0][j] = gapState
 	}
 	type pv struct {
 		state int
 		cost  float64
 		arc   float64
 	}
-	// Streets only: a step between samples must cover about as much street
-	// as it covers shape (Newson & Krumm's transition term). Bus shapes are
-	// dense surveys of the street ridden, and without this a side street a
-	// few metres nearer the shape won on emission alone: the path wandered
-	// round the block, took the wrong ramp of a cloverleaf, or backed up a
-	// piece to rejoin it. Rail keeps its tuned costs untouched.
-	travel := patternLayer(pat.Route.Type) == "street"
+	travel := wantLayer == "street"
 	stepLen := shape.Len() / float64(max(n-1, 1))
+	gapSwitch := m.p.GapSwitch
 	var prevs []pv
+	bestCost := m.bestCost
+	bestPrev := m.bestPrev
 	for i := 1; i < n; i++ {
-		dp[i] = mkRow(i)
-		// previous states sorted by cost: transition costs are ≥0, so the
-		// scan can stop once the running best beats the remaining prevs
+		ci := cands[i]
+		nci := len(ci)
+		gapSlot := nci
 		prevs = prevs[:0]
-		for j, c := range dp[i-1] {
+		prevCands := cands[i-1]
+		for j, cost := range prevCost {
 			arc := 0.0
-			if j < len(cands[i-1]) {
-				arc = cands[i-1][j].arc
+			if j < len(prevCands) {
+				arc = prevCands[j].arc
 			}
-			prevs = append(prevs, pv{stateOf(i-1, j), c.cost, arc})
+			prevs = append(prevs, pv{stateOf(i-1, j), cost, arc})
 		}
-		// state id breaks exact-cost ties: the old map-iteration order fed
-		// an unstable sort, which is run-to-run random exactly when a tie
-		// could matter
-		sort.Slice(prevs, func(a, b int) bool {
-			if prevs[a].cost != prevs[b].cost {
-				return prevs[a].cost < prevs[b].cost
+		// Insertion sort (len(prevs) ≤ ~45): zero closure/interface overhead,
+		// exact (cost asc, state asc) order.
+		for a := 1; a < len(prevs); a++ {
+			v := prevs[a]
+			b := a - 1
+			for b >= 0 && (prevs[b].cost > v.cost || (prevs[b].cost == v.cost && prevs[b].state > v.state)) {
+				prevs[b+1] = prevs[b]
+				b--
 			}
-			return prevs[a].state < prevs[b].state
-		})
+			prevs[b+1] = v
+		}
 
-		relax := func(slot, state int, emit, arc float64) {
-			best := math.Inf(1)
-			bestPrev := gapState
-			for _, u := range prevs {
-				if u.cost >= best {
-					break
+		// Stamp current sample's candidates into dense O(1) lookup table.
+		m.candEpoch++
+		if m.candEpoch == 0 {
+			clear(m.candStamp)
+			m.candEpoch = 1
+		}
+		cEpoch := m.candEpoch
+		for j, c := range ci {
+			m.candSlot[c.edge] = j
+			m.candStamp[c.edge] = cEpoch
+		}
+
+		if cap(bestCost) < nci+1 {
+			bestCost = make([]float64, nci+1)
+			bestPrev = make([]int, nci+1)
+		} else {
+			bestCost = bestCost[:nci+1]
+			bestPrev = bestPrev[:nci+1]
+		}
+		inf := math.Inf(1)
+		for j := 0; j <= nci; j++ {
+			bestCost[j] = inf
+			bestPrev[j] = gapState
+		}
+
+		turnHere := turns[i]
+		reachHere := reach[i]
+		// Early-out bound: transition costs are >= 0, so once u.cost >= worstBest
+		// (the largest bestCost across all slots), no remaining prev u can improve
+		// any slot. Track it once all slots have been touched (or after the first
+		// few prevs).
+		worstBest := inf
+		for ui, u := range prevs {
+			if math.IsInf(u.cost, 1) || u.cost >= worstBest {
+				break
+			}
+			if u.state == gapState {
+				// gap → gap (cost 0)
+				if u.cost < bestCost[gapSlot] {
+					bestCost[gapSlot] = u.cost
+					bestPrev[gapSlot] = gapState
 				}
-				t := m.trans(u.state, state, turns[i])
-				if m.unsupported(u.state, u.arc, state, arc, turns[i]) > reach[i] {
+				// gap → candidate (cost gapSwitch)
+				gc := u.cost + gapSwitch
+				for j := 0; j < nci; j++ {
+					if gc < bestCost[j] {
+						bestCost[j] = gc
+						bestPrev[j] = gapState
+					}
+				}
+				// Every slot now has a finite upper bound <= gc; recompute worstBest.
+				wb := bestCost[gapSlot]
+				for j := 0; j < nci; j++ {
+					if bestCost[j] > wb {
+						wb = bestCost[j]
+					}
+				}
+				worstBest = wb
+				continue
+			}
+			// candidate → gap (cost gapSwitch)
+			if gc := u.cost + gapSwitch; gc < bestCost[gapSlot] {
+				bestCost[gapSlot] = gc
+				bestPrev[gapSlot] = u.state
+			}
+			uLen := m.g.edges[u.state].Line.Len()
+			// Same-state transition (u == v, cost 0 + optional street travelPen)
+			if m.candStamp[u.state] == cEpoch {
+				slot := m.candSlot[u.state]
+				t := 0.0
+				if travel {
+					av := ci[slot].arc
+					var sd float64
+					if av >= u.arc {
+						sd = av - u.arc
+					} else {
+						sd = 2*(u.arc-av) + uLen
+					}
+					t = travelPen * math.Abs(sd-stepLen)
+				}
+				if c := u.cost + t; c < bestCost[slot] {
+					bestCost[slot] = c
+					bestPrev[slot] = u.state
+				}
+			}
+			// Graph transitions u → v along bounded single-source reach list
+			remU := uLen - u.arc
+			for _, re := range m.reachFrom(u.state) {
+				if m.candStamp[re.to] != cEpoch {
 					continue
 				}
-				if travel && !math.IsInf(t, 1) && u.state != gapState && state != gapState {
-					t += travelPen * math.Abs(m.streetDist(u.state, u.arc, state, arc)-stepLen)
+				slot := m.candSlot[re.to]
+				var t, viaLen float64
+				if turnHere {
+					t, viaLen = re.costTurn, re.viaLenTurn
+				} else {
+					t, viaLen = re.costNoTurn, re.viaLenNoTurn
 				}
-				if u.cost+t < best {
-					best = u.cost + t
-					bestPrev = u.state
+				if u.cost+t >= bestCost[slot] {
+					continue
+				}
+				unsup := remU + viaLen + ci[slot].arc
+				if unsup > reachHere {
+					continue
+				}
+				if travel {
+					sd := remU + re.viaLenTurn + ci[slot].arc
+					t += travelPen * math.Abs(sd-stepLen)
+				}
+				if c := u.cost + t; c < bestCost[slot] {
+					bestCost[slot] = c
+					bestPrev[slot] = u.state
 				}
 			}
-			if !math.IsInf(best, 1) {
-				dp[i][slot] = cell{best + emit, bestPrev}
+			if ui >= 2 && ui&3 == 3 {
+				wb := bestCost[gapSlot]
+				for j := 0; j < nci; j++ {
+					if bestCost[j] > wb {
+						wb = bestCost[j]
+					}
+				}
+				worstBest = wb
 			}
 		}
-		for j, c := range cands[i] {
-			relax(j, c.edge, c.emit, c.arc)
+
+		rowPrev := dpPrev[i]
+		curCost = curCost[:nci+1]
+		for j := 0; j < nci; j++ {
+			if !math.IsInf(bestCost[j], 1) {
+				curCost[j] = bestCost[j] + ci[j].emit
+				rowPrev[j] = int32(bestPrev[j])
+			} else {
+				curCost[j] = inf
+				rowPrev[j] = gapState
+			}
 		}
-		relax(len(cands[i]), gapState, gapEmit[i], 0)
+		if !math.IsInf(bestCost[gapSlot], 1) {
+			curCost[gapSlot] = bestCost[gapSlot] + gapEmit[i]
+			rowPrev[gapSlot] = int32(bestPrev[gapSlot])
+		} else {
+			curCost[gapSlot] = inf
+			rowPrev[gapSlot] = gapState
+		}
+		prevCost, curCost = curCost, prevCost
 	}
+	m.bestCost = bestCost
+	m.bestPrev = bestPrev
 
 	// backtrack (smallest state id wins exact-cost ties — the map
 	// iteration here was run-to-run random exactly when a tie could matter)
 	last, best := gapState, math.Inf(1)
-	for j, c := range dp[n-1] {
-		if s := stateOf(n-1, j); c.cost < best || (c.cost == best && s < last) {
-			best, last = c.cost, s
+	for j, cost := range prevCost {
+		if s := stateOf(n-1, j); cost < best || (cost == best && s < last) {
+			best, last = cost, s
 		}
 	}
 	states := make([]int, n)
@@ -1229,9 +1485,166 @@ func (m *matcher) matchOne(pat gtfs.Pattern, frame geo.Frame, guide []geo.Pt) (P
 				}
 			}
 		}
-		states[i-1] = dp[i][slot].prev
+		states[i-1] = int(dpPrev[i][slot])
 	}
 	return m.assemble(pat, shape, states, turns, shapeArc)
+}
+
+// reachFrom returns every directed edge reachable from u within MaxWalk,
+// lazily computed via one single-source bounded Dijkstra (and a second
+// reversal-free pass only when u has at least one reversing path).
+func (m *matcher) reachFrom(u int) []reachEdge {
+	if m.reachBuilt[u] {
+		return m.reach[u]
+	}
+	m.reachBuilt[u] = true
+	all, hasRev := m.walkAllFrom(u, m.p.MaxWalk, true)
+	if !hasRev {
+		m.reach[u] = all
+		return all
+	}
+	fwd, _ := m.walkAllFrom(u, m.p.MaxWalk, false)
+	// Map fwd arrivals (typically tiny) onto all's reversing entries.
+	fwdIdx := make(map[int]int, len(fwd))
+	for i, f := range fwd {
+		fwdIdx[f.to] = i
+	}
+	for i := range all {
+		if all[i].costNoTurn != all[i].costTurn { // marked as reversing
+			if fi, ok := fwdIdx[all[i].to]; ok {
+				all[i].costNoTurn = fwd[fi].costTurn
+				all[i].viaLenNoTurn = fwd[fi].viaLenTurn
+			} else {
+				all[i].costNoTurn = all[i].costTurn + unshapedReversePen
+				all[i].viaLenNoTurn = all[i].viaLenTurn
+			}
+		}
+	}
+	m.reach[u] = all
+	return all
+}
+
+// walkAllFrom runs one single-source Pareto-labeled Dijkstra from u bounded by
+// maxWalk, recording the exact minimum-cost arrival at every reachable target
+// edge v != u. Matches walk(u, v, maxWalk, reverse) for every reachable v.
+func (m *matcher) walkAllFrom(u int, maxWalk float64, reverse bool) ([]reachEdge, bool) {
+	g, p := m.g, m.p
+	ws := &m.ws
+	ne := len(g.edges)
+	if len(ws.stamp) < ne {
+		ws.cost = make([]float64, ne)
+		ws.wlen = make([]float64, ne)
+		ws.stamp = make([]uint32, ne)
+	}
+	if len(m.arrStamp) < ne {
+		m.arrStamp = make([]uint32, ne)
+		m.arrCost = make([]float64, ne)
+		m.arrViaLen = make([]float64, ne)
+		m.arrRev = make([]bool, ne)
+	}
+	ws.epoch++
+	if ws.epoch == 0 {
+		clear(ws.stamp)
+		ws.epoch = 1
+	}
+	epoch := ws.epoch
+	m.arrEpoch++
+	if m.arrEpoch == 0 {
+		clear(m.arrStamp)
+		m.arrEpoch = 1
+	}
+	aEpoch := m.arrEpoch
+	m.arrTouched = m.arrTouched[:0]
+
+	ws.arena = append(ws.arena[:0], wlabel{edge: u, prevIdx: -1})
+	arena := ws.arena
+	ws.pq = append(ws.pq[:0], walkItem{edge: u})
+	pq := &ws.pq
+	ws.stamp[u], ws.cost[u], ws.wlen[u] = epoch, 0, 0
+	for pq.Len() > 0 {
+		cur := heap.Pop(pq).(walkItem)
+		lab := arena[cur.labelIdx]
+		if ws.stamp[lab.edge] == epoch &&
+			lab.cost > ws.cost[lab.edge] && lab.walkLen > ws.wlen[lab.edge] {
+			continue
+		}
+		for oi, nx := range g.nodes[g.edges[lab.edge].To].Out {
+			uturn := nx == g.rev(lab.edge)
+			reverses := g.tipRev[lab.edge][oi]
+			if reverses && !reverse {
+				continue
+			}
+			c := lab.cost + g.turn[lab.edge][oi]*p.WTurn
+			if uturn {
+				c += p.UTurnPen
+			}
+			rev := lab.reverses || reverses
+			// Record arrival at target edge nx (without nx's intermediate cost/len).
+			if nx != u {
+				if m.arrStamp[nx] != aEpoch {
+					m.arrStamp[nx] = aEpoch
+					m.arrCost[nx] = c
+					m.arrViaLen[nx] = lab.walkLen
+					m.arrRev[nx] = rev
+					m.arrTouched = append(m.arrTouched, nx)
+				} else if c < m.arrCost[nx] {
+					m.arrCost[nx] = c
+					m.arrViaLen[nx] = lab.walkLen
+					m.arrRev[nx] = rev
+				}
+			}
+			// Continue through nx as an intermediate edge.
+			el := g.edges[nx].Line.Len()
+			wl := lab.walkLen + el
+			if wl > maxWalk {
+				continue
+			}
+			ci := c + el*p.WWalk + p.WHop
+			if g.isXover[nx] {
+				ci += crossoverPen
+			}
+			if g.isYard[nx] {
+				ci += servicePen
+			}
+			if g.lvl[lab.edge]*g.lvl[nx] < 0 {
+				ci += levelJumpPen
+			}
+			if ws.stamp[nx] == epoch {
+				if ci >= ws.cost[nx] && wl >= ws.wlen[nx] {
+					continue
+				}
+				ws.cost[nx] = math.Min(ci, ws.cost[nx])
+				ws.wlen[nx] = math.Min(wl, ws.wlen[nx])
+			} else {
+				ws.stamp[nx], ws.cost[nx], ws.wlen[nx] = epoch, ci, wl
+			}
+			arena = append(arena, wlabel{edge: nx, prevIdx: cur.labelIdx, cost: ci, walkLen: wl, reverses: rev})
+			heap.Push(pq, walkItem{edge: nx, cost: ci, walkLen: wl, labelIdx: len(arena) - 1})
+		}
+	}
+	ws.arena = arena
+	if len(m.arrTouched) == 0 {
+		return nil, false
+	}
+	out := make([]reachEdge, len(m.arrTouched))
+	hasRev := false
+	for i, nx := range m.arrTouched {
+		c := m.arrCost[nx]
+		vl := m.arrViaLen[nx]
+		cNoTurn := c
+		if m.arrRev[nx] {
+			hasRev = true
+			cNoTurn = -1 // sentinel for reachFrom to resolve via fwd pass
+		}
+		out[i] = reachEdge{
+			to:           nx,
+			costTurn:     c,
+			viaLenTurn:   vl,
+			costNoTurn:   cNoTurn,
+			viaLenNoTurn: vl,
+		}
+	}
+	return out, hasRev
 }
 
 // unshapedReversePen: a walk that changes ends where the shape does not —
