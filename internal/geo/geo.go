@@ -6,6 +6,7 @@ import (
 	"math"
 	"runtime"
 	"sync"
+	"sync/atomic"
 )
 
 // Pt is a point in the local metric frame (meters).
@@ -524,6 +525,46 @@ func ParFor(lo, hi int, fn func(i int)) {
 				fn(i)
 			}
 		}(wk)
+	}
+	wg.Wait()
+}
+
+// ParForAll fans out coarse-grained work [lo, hi) across workers with dynamic
+// work stealing (no minimum count threshold, so 10-200 heavy items like yard
+// regions or GTFS patterns saturate all cores without straggler imbalance).
+func ParForAll(lo, hi int, fn func(i int)) {
+	n := hi - lo
+	if n <= 1 {
+		for i := lo; i < hi; i++ {
+			fn(i)
+		}
+		return
+	}
+	nw := runtime.GOMAXPROCS(0)
+	if nw > n {
+		nw = n
+	}
+	if nw <= 1 {
+		for i := lo; i < hi; i++ {
+			fn(i)
+		}
+		return
+	}
+	var next atomic.Int64
+	next.Store(int64(lo))
+	var wg sync.WaitGroup
+	for wk := 0; wk < nw; wk++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				i := int(next.Add(1) - 1)
+				if i >= hi {
+					return
+				}
+				fn(i)
+			}
+		}()
 	}
 	wg.Wait()
 }

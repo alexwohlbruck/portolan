@@ -575,8 +575,9 @@ func Split(paths []Path, tracks []bundle.Track) (*Network, error) {
 		twinTram[i] = tramFamily(st.Ways)
 	}
 	rp := bundle.DefaultParams()
+	refined := map[refineSig]bool{}
 	dbgNet("pre-refine", net)
-	refineEdges(net, strandLines, sgrid, strandTram, twinLines, tgrid, twinTram, p, rp, streetRoute)
+	refineEdges(net, strandLines, sgrid, strandTram, twinLines, tgrid, twinTram, p, rp, streetRoute, refined)
 	dbgNet("refine0", net)
 
 	// ---- law 3: edges sustained-parallel within mate range are ONE visual
@@ -592,7 +593,7 @@ func Split(paths []Path, tracks []bundle.Track) (*Network, error) {
 			break
 		}
 		dbgNet(fmt.Sprintf("bundle%d", i), net)
-		refineEdges(net, strandLines, sgrid, strandTram, twinLines, tgrid, twinTram, p, rp, streetRoute)
+		refineEdges(net, strandLines, sgrid, strandTram, twinLines, tgrid, twinTram, p, rp, streetRoute, refined)
 	}
 
 	// ---- law 16: fold rings into lollipop sticks. An edge that runs a
@@ -604,7 +605,7 @@ func Split(paths []Path, tracks []bundle.Track) (*Network, error) {
 	dbgNet("pre-fold", net)
 	foldRings(net)
 	dbgNet("post-fold", net)
-	refineEdges(net, strandLines, sgrid, strandTram, twinLines, tgrid, twinTram, p, rp, streetRoute)
+	refineEdges(net, strandLines, sgrid, strandTram, twinLines, tgrid, twinTram, p, rp, streetRoute, refined)
 	dropShadowStubs(net)
 	dbgNet("post-shadow", net)
 	// a gap edge whose ENDPOINTS nearly coincide is not missing track —
@@ -656,7 +657,7 @@ func Split(paths []Path, tracks []bundle.Track) (*Network, error) {
 	// fragments were median-refined separately, so their joints survive
 	// contraction as kinks mid-edge — refine the merged edges as whole
 	// strands once more.
-	refineEdges(net, strandLines, sgrid, strandTram, twinLines, tgrid, twinTram, p, rp, streetRoute)
+	refineEdges(net, strandLines, sgrid, strandTram, twinLines, tgrid, twinTram, p, rp, streetRoute, refined)
 	dbgNet("post-refine2", net)
 	// ---- junction nodes at the meet of their corridors' centerlines
 	for ni := range net.Nodes {
@@ -739,7 +740,7 @@ func Split(paths []Path, tracks []bundle.Track) (*Network, error) {
 	// the Lake corridor east of Garvey rode its seed's own track (the
 	// north rail, 6-decimal identical) instead of the pair's center.
 	// Refine moves interior vertices only, so the trimmed ends hold.
-	refineEdges(net, strandLines, sgrid, strandTram, twinLines, tgrid, twinTram, p, rp, streetRoute)
+	refineEdges(net, strandLines, sgrid, strandTram, twinLines, tgrid, twinTram, p, rp, streetRoute, refined)
 	// the junction-leg collapse re-welded nodes to LEG MIDPOINTS,
 	// overwriting the earlier least-squares meets — Tower 18's node sat
 	// 15 m north of the Lake axis and every corridor tail kinked up to
@@ -1251,9 +1252,31 @@ func foldRings(net *Network) {
 	rebuildAdj(net)
 }
 
+type refineSig struct {
+	n         int
+	p0, pm, p1 geo.Pt
+	routes    string
+	freeStart bool
+	freeEnd   bool
+}
+
+func edgeRefineSig(e *Edge, freeStart, freeEnd bool) refineSig {
+	n := len(e.Pts)
+	return refineSig{
+		n:         n,
+		p0:        e.Pts[0],
+		pm:        e.Pts[n/2],
+		p1:        e.Pts[n-1],
+		routes:    strings.Join(e.Routes, ","),
+		freeStart: freeStart,
+		freeEnd:   freeEnd,
+	}
+}
+
 func refineEdges(net *Network, strandLines []*geo.Line, sgrid *geo.Grid,
 	strandTram []bool, twinLines []*geo.Line, tgrid *geo.Grid, twinTram []bool,
-	p splitParams, rp bundle.Params, streetRoute map[string]bool) {
+	p splitParams, rp bundle.Params, streetRoute map[string]bool,
+	refined map[refineSig]bool) {
 	if os.Getenv("PORTOLAN_NOREFINE") != "" {
 		return
 	}
@@ -1276,6 +1299,8 @@ func refineEdges(net *Network, strandLines []*geo.Line, sgrid *geo.Grid,
 	}
 
 	var wg sync.WaitGroup
+	var refMu sync.Mutex
+	var newSigs []refineSig
 	// GOMAXPROCS, not NumCPU: each in-flight refinement holds working
 	// buffers proportional to its edge's LENGTH, and a continental region
 	// (us-intercity: 4,000 km edges) at NumCPU concurrency peaked past
@@ -1303,9 +1328,14 @@ func refineEdges(net *Network, strandLines []*geo.Line, sgrid *geo.Grid,
 		if e.From == e.To || e.Pts[0].Dist(e.Pts[len(e.Pts)-1]) < 60 {
 			continue
 		}
+		freeStart := deg[e.From] == 1
+		freeEnd := deg[e.To] == 1
+		if refined != nil && refined[edgeRefineSig(e, freeStart, freeEnd)] {
+			continue
+		}
 		wg.Add(1)
 		sem <- struct{}{}
-		go func() {
+		go func(e *Edge, freeStart, freeEnd bool) {
 			defer func() { <-sem; wg.Done() }()
 			erp := rp
 			street := len(e.Routes) > 0
@@ -1322,8 +1352,8 @@ func refineEdges(net *Network, strandLines []*geo.Line, sgrid *geo.Grid,
 			// dragged the group-centered line back onto the one ridden
 			// rail over its final blocks (the Gold at Sunnyside). Freed,
 			// the correction extends to the tip and the node follows.
-			erp.FreeStart = deg[e.From] == 1
-			erp.FreeEnd = deg[e.To] == 1
+			erp.FreeStart = freeStart
+			erp.FreeEnd = freeEnd
 			cl := geo.NewLine(e.Pts)
 			var members []*geo.Line
 			for round := 0; round < 2; round++ {
@@ -1386,9 +1416,18 @@ func refineEdges(net *Network, strandLines []*geo.Line, sgrid *geo.Grid,
 			if erp.FreeEnd {
 				net.Nodes[e.To].At = cl.Pts[len(cl.Pts)-1]
 			}
-		}()
+			if refined != nil && len(e.Pts) >= 3 {
+				sig := edgeRefineSig(e, freeStart, freeEnd)
+				refMu.Lock()
+				newSigs = append(newSigs, sig)
+				refMu.Unlock()
+			}
+		}(e, freeStart, freeEnd)
 	}
 	wg.Wait()
+	for _, sig := range newSigs {
+		refined[sig] = true
+	}
 }
 
 // edgeTwins finds unridden DIRECTIONAL TWINS of a centerline: strands
@@ -1482,65 +1521,58 @@ func edgeTwins(cl *geo.Line, twinLines []*geo.Line, tgrid *geo.Grid, street bool
 	stabN := int(math.Ceil(stabRun / ds))
 	cur := map[int]*stab{}
 	stable := map[int]bool{}
+	here := map[int]bool{}
+	seen := map[int]bool{}
+	type candHit struct {
+		si int
+		d  float64
+	}
+	var hits []candHit
 	for _, q := range samples {
-		here := map[int]bool{}
-		tgrid.Near(q, twinMax, func(si int) {
-			if twinLines[si].Within(q, twinMax) {
-				here[si] = true
-			}
-		})
+		clear(here)
 		if !street {
-			seen := map[int]bool{}
-			cand := 0
-			tgrid.Near(q, stabWide, func(si int) {
-				if twinLines[si].Within(q, stabWide) {
-					cand++
+			clear(seen)
+			hits = hits[:0]
+			tgrid.NearProject(q, stabWide, nil, func(si int, _, d float64) {
+				if d < stabWide {
+					hits = append(hits, candHit{si, d})
+					if d < twinMax {
+						here[si] = true
+					}
 				}
 			})
-			// YARD GUARD (owner's rule: many parallel tracks beside the one
-			// under inspection means a yard or terminal throat). The pair
-			// notion only holds where there IS a pair — with several
-			// candidates alongside, "the twin" is ambiguous and admitting
-			// one drags the median into the ladder (the 9 Av/West End
-			// 4-to-7-track structure kinked 45 deg). The yard rule has
-			// arrived: inside a detected region the accumulator stays
-			// cleared even where pool exclusion has emptied twinLines and
-			// the density count would read calm. The count stays as the
-			// fallback for yards the detector misses; both signals only
-			// SUPPRESS, so their union can only move toward the tuned
-			// corridor behaviour.
-			if yardIx.InYard(q) || cand > 1 {
+			if yardIx.InYard(q) || len(hits) > 1 {
 				clear(cur)
-				cand = 0
+			} else if len(hits) == 1 {
+				h := hits[0]
+				seen[h.si] = true
+				s := cur[h.si]
+				if s == nil {
+					s = &stab{}
+					cur[h.si] = s
+				}
+				s.d = append(s.d, h.d)
+				if !stable[h.si] && len(s.d) >= stabN {
+					lo, hi := h.d, h.d
+					for _, v := range s.d[len(s.d)-stabN:] {
+						lo, hi = math.Min(lo, v), math.Max(hi, v)
+					}
+					if hi-lo <= stabBand {
+						stable[h.si] = true
+					}
+				}
 			}
-			tgrid.Near(q, stabWide, func(si int) {
-				if cand == 0 {
-					return
-				}
-				if d, ok := twinLines[si].DistToCapped(q, stabWide); ok {
-					seen[si] = true
-					s := cur[si]
-					if s == nil {
-						s = &stab{}
-						cur[si] = s
-					}
-					s.d = append(s.d, d)
-					if !stable[si] && len(s.d) >= stabN {
-						lo, hi := d, d
-						for _, v := range s.d[len(s.d)-stabN:] {
-							lo, hi = math.Min(lo, v), math.Max(hi, v)
-						}
-						if hi-lo <= stabBand {
-							stable[si] = true
-						}
-					}
-				}
-			})
 			for si := range cur {
 				if !seen[si] {
 					delete(cur, si)
 				}
 			}
+		} else {
+			tgrid.Near(q, twinMax, func(si int) {
+				if twinLines[si].Within(q, twinMax) {
+					here[si] = true
+				}
+			})
 		}
 		for si := range runs {
 			if !here[si] {
@@ -1612,8 +1644,9 @@ func edgeMates(cl *geo.Line, strandLines []*geo.Line,
 	samples := cl.Resample(ds)
 	runs := map[int]int{}  // strand → current consecutive run
 	bests := map[int]int{} // strand → best run
+	here := map[int]bool{}
 	for _, q := range samples {
-		here := map[int]bool{}
+		clear(here)
 		sgrid.Near(q, p.MateMax, func(si int) { here[si] = true })
 		for si := range runs {
 			if !here[si] {

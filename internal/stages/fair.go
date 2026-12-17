@@ -921,17 +921,17 @@ func FairCtx(ctx context.Context, n *Network, slots map[int][]string,
 				}
 			}
 			chainStraight := bend < straightBend && chainTurn < 60
-			retryAt := 25.0
+			retryAt := 10.0
 			if chainStraight {
 				retryAt = 0
 			}
 			if mt := maxTurn12(smoothPolyline(geo.NewLine(chain))); !onSteel && mt > retryAt {
 				// the pieced chain drags junction-interior geometry (branch
-				// ramps, weld curls) into the connector. A hand doesn't: it
-				// draws one curve between the cut points, tangent to the
-				// steadies. Retry as a cubic Bézier fitted to the
-				// TRUSTWORTHY tangents — the steady-side ends of the cut
-				// pieces — and only give up if even that can't draw.
+				// ramps, weld curls, pinched V-corners at the node) into the
+				// connector. A hand doesn't: it draws one curve between the
+				// cut points, tangent to the steadies. Retry as a cubic Bézier
+				// fitted to the TRUSTWORTHY tangents — the steady-side ends of
+				// the cut pieces — and only give up if even that can't draw.
 				p0, p3 := tail[0], head[len(head)-1]
 				t0 := geo.NewLine(tail).TangentAtArc(0, 12)
 				t3 := geo.NewLine(head).TangentAtArc(geo.NewLine(head).Len(), 12)
@@ -953,10 +953,16 @@ func FairCtx(ctx context.Context, n *Network, slots map[int][]string,
 				// STAND IN for it, never redraw it: bound how far it strays
 				// from the pieced geometry before letting it win.
 				bezOK := true
+				maxStray := 0.0
 				if chainTurn >= 60 {
+					maxStray = 40
+				} else if mt <= 25 && !chainStraight {
+					maxStray = 25
+				}
+				if maxStray > 0 {
 					bl := geo.NewLine(bez)
 					for _, cp := range chain {
-						if bl.DistTo(cp) > 40 {
+						if bl.DistTo(cp) > maxStray {
 							bezOK = false
 							break
 						}
@@ -1380,7 +1386,95 @@ func smoothPolylineOnce(l *geo.Line, s float64) *geo.Line {
 		out = append(out, simp[len(simp)-1])
 		simp = out
 	}
+	simp = infillCurves(simp, s)
 	return geo.NewLine(simp)
+}
+
+// infillCurves identifies under-tessellated curved spans and infills them with
+// a centripetal Catmull-Rom spline (α = 0.5). Endpoints and all existing
+// vertices are interpolated exactly (no corner-cutting shrinkage), straight
+// runs are untouched, and every infilled point is deviation-clamped so
+// critical track geometry and junction seams never drift.
+func infillCurves(pts []geo.Pt, s float64) []geo.Pt {
+	n := len(pts)
+	if n < 3 {
+		return pts
+	}
+	const (
+		minTurnDeg    = 2.0  // below this, span is straight — no infill
+		maxTurnDeg    = 65.0 // above this, keep crisp (don't overshoot a reversal)
+		targetTurnDeg = 2.5  // desired max turn per sub-segment
+		minSegM       = 5.0  // don't subdivide already-dense spans
+		minSubSegM    = 4.0  // floor on sub-segment length
+		maxSubdiv     = 10
+	)
+	// Precompute interior turn angles once.
+	turns := make([]float64, n)
+	for i := 1; i < n-1; i++ {
+		turns[i] = geo.TurnDeg(pts[i-1], pts[i], pts[i+1])
+	}
+	out := make([]geo.Pt, 0, n+n/2)
+	out = append(out, pts[0])
+	for i := 0; i < n-1; i++ {
+		p1, p2 := pts[i], pts[i+1]
+		L := p1.Dist(p2)
+		tA, tB := turns[i], turns[i+1]
+		bend := math.Max(tA, tB)
+		if bend < minTurnDeg || tA > maxTurnDeg || tB > maxTurnDeg || L < minSegM {
+			out = append(out, p2)
+			continue
+		}
+		k := int(math.Ceil(bend / targetTurnDeg))
+		maxK := int(L / minSubSegM)
+		if k > maxK {
+			k = maxK
+		}
+		if k > maxSubdiv {
+			k = maxSubdiv
+		}
+		if k < 2 {
+			out = append(out, p2)
+			continue
+		}
+		// Control points with natural mirrored tangents at pinned ends.
+		var p0, p3 geo.Pt
+		if i > 0 {
+			p0 = pts[i-1]
+		} else {
+			p0 = p1.Add(p1.Sub(p2))
+		}
+		if i+2 < n {
+			p3 = pts[i+2]
+		} else {
+			p3 = p2.Add(p2.Sub(p1))
+		}
+		// Centripetal knot spacing (α = 0.5): guarantees no cusps or loops.
+		d01 := math.Sqrt(math.Max(1e-9, p0.Dist(p1)))
+		d12 := math.Sqrt(math.Max(1e-9, L))
+		d23 := math.Sqrt(math.Max(1e-9, p2.Dist(p3)))
+		t0 := 0.0
+		t1 := t0 + d01
+		t2 := t1 + d12
+		t3 := t2 + d23
+		maxDev := math.Min(3.0*s, 0.12*L)
+		for m := 1; m < k; m++ {
+			frac := float64(m) / float64(k)
+			t := t1 + (t2-t1)*frac
+			a1 := geo.Lerp(p0, p1, (t-t0)/(t1-t0))
+			a2 := geo.Lerp(p1, p2, (t-t1)/(t2-t1))
+			a3 := geo.Lerp(p2, p3, (t-t2)/(t3-t2))
+			b1 := geo.Lerp(a1, a2, (t-t0)/(t2-t0))
+			b2 := geo.Lerp(a2, a3, (t-t1)/(t3-t1))
+			q := geo.Lerp(b1, b2, (t-t1)/(t2-t1))
+			if dev := segDistPt(q, p1, p2); dev > maxDev && dev > 1e-9 {
+				chordPt := geo.Lerp(p1, p2, frac)
+				q = geo.Lerp(chordPt, q, maxDev/dev)
+			}
+			out = append(out, q)
+		}
+		out = append(out, p2)
+	}
+	return out
 }
 
 func segDistPt(p, a, b geo.Pt) float64 {

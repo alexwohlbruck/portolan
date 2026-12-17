@@ -41,18 +41,17 @@ func hullOutline(steel []*geo.Line, pad float64) []geo.Pt {
 	if nx < 2 || ny < 2 {
 		return nil
 	}
-	// Signed field: distance-to-steel minus pad; negative = inside.
-	// STAMPED, not queried: walking the steel at 3 m and writing min
-	// distance into the surrounding grid window is union-of-buffers
-	// exactly (disc scalloping at 3 m spacing is <8 cm), and it never
-	// scans a dense ladder's segment lists — the per-point NearestDist
-	// version took minutes on the Kearny complex alone.
-	reach := pad + closeM + 2*msGridM
-	f := make([]float64, nx*ny)
-	for i := range f {
-		f[i] = 1e9
-	}
-	win := int(math.Ceil(reach / msGridM))
+	// Dilated mask directly: f[i] was only ever thresholded at <= pad+closeM
+	// to seed dist2. Marking dist2 directly with squared-distance checks
+	// (falling back to Hypot only on the ±1e-9 knife edge) and skipping
+	// already-marked cells produces the exact same mask with ~50x fewer ops
+	// and half the memory.
+	thresh := pad + closeM
+	thresh2 := thresh * thresh
+	thresh2Lo := thresh2 * (1 - 1e-9)
+	thresh2Hi := thresh2 * (1 + 1e-9)
+	dist2 := make([]float64, nx*ny)
+	win := int(math.Ceil(thresh/msGridM)) + 1
 	const stampStep = 3.0
 	for _, l := range steel {
 		total := l.Len()
@@ -63,11 +62,23 @@ func hullOutline(steel []*geo.Line, pad float64) []geo.Pt {
 			p := l.AtArc(s)
 			ci := int(math.Round((p.X - x0) / msGridM))
 			cj := int(math.Round((p.Y - y0) / msGridM))
-			for j := max(0, cj-win); j <= min(ny-1, cj+win); j++ {
-				for i := max(0, ci-win); i <= min(nx-1, ci+win); i++ {
-					g := geo.Pt{X: x0 + float64(i)*msGridM, Y: y0 + float64(j)*msGridM}
-					if d := g.Dist(p); d < f[j*nx+i] {
-						f[j*nx+i] = d
+			j0, j1 := max(0, cj-win), min(ny-1, cj+win)
+			i0, i1 := max(0, ci-win), min(nx-1, ci+win)
+			for j := j0; j <= j1; j++ {
+				dy := y0 + float64(j)*msGridM - p.Y
+				dy2 := dy * dy
+				if dy2 > thresh2Hi {
+					continue
+				}
+				row := j * nx
+				for i := i0; i <= i1; i++ {
+					if dist2[row+i] != 0 {
+						continue
+					}
+					dx := x0 + float64(i)*msGridM - p.X
+					d2 := dx*dx + dy2
+					if d2 <= thresh2Lo || (d2 <= thresh2Hi && math.Hypot(dx, dy) <= thresh) {
+						dist2[row+i] = 1e9
 					}
 				}
 			}
@@ -76,45 +87,70 @@ func hullOutline(steel []*geo.Line, pad float64) []geo.Pt {
 			}
 		}
 	}
-	// Morphological CLOSING: contouring raw distance at pad weaves the
-	// boundary between tracks wherever coverage dips — the owner's "the
-	// shape is fitted too well". Dilate to pad+closeM, then erode by
-	// closeM: gaps under ~2×closeM bridge, concave pinches round off, and
-	// the outer boundary still sits ~pad from the outermost steel. The
-	// erosion is a two-pass chamfer distance from the dilated mask's
-	// complement.
-	dist2 := make([]float64, nx*ny)
-	for i := range dist2 {
-		if f[i] <= pad+closeM {
-			dist2[i] = 1e9 // inside the dilated mask: distance unknown yet
-		}
-	}
 	w1, w2 := msGridM, msGridM*math.Sqrt2
-	relax := func(i, j, di, dj int, w float64) {
-		ni, nj := i+di, j+dj
-		if ni < 0 || ni >= nx || nj < 0 || nj >= ny {
-			return
-		}
-		if d := dist2[nj*nx+ni] + w; d < dist2[j*nx+i] {
-			dist2[j*nx+i] = d
-		}
-	}
 	for j := 0; j < ny; j++ {
+		row := j * nx
 		for i := 0; i < nx; i++ {
-			relax(i, j, -1, 0, w1)
-			relax(i, j, 0, -1, w1)
-			relax(i, j, -1, -1, w2)
-			relax(i, j, 1, -1, w2)
+			best := dist2[row+i]
+			if best == 0 {
+				continue
+			}
+			if i > 0 {
+				if d := dist2[row+i-1] + w1; d < best {
+					best = d
+				}
+			}
+			if j > 0 {
+				prev := row - nx
+				if d := dist2[prev+i] + w1; d < best {
+					best = d
+				}
+				if i > 0 {
+					if d := dist2[prev+i-1] + w2; d < best {
+						best = d
+					}
+				}
+				if i+1 < nx {
+					if d := dist2[prev+i+1] + w2; d < best {
+						best = d
+					}
+				}
+			}
+			dist2[row+i] = best
 		}
 	}
 	for j := ny - 1; j >= 0; j-- {
+		row := j * nx
 		for i := nx - 1; i >= 0; i-- {
-			relax(i, j, 1, 0, w1)
-			relax(i, j, 0, 1, w1)
-			relax(i, j, 1, 1, w2)
-			relax(i, j, -1, 1, w2)
+			best := dist2[row+i]
+			if best == 0 {
+				continue
+			}
+			if i+1 < nx {
+				if d := dist2[row+i+1] + w1; d < best {
+					best = d
+				}
+			}
+			if j+1 < ny {
+				next := row + nx
+				if d := dist2[next+i] + w1; d < best {
+					best = d
+				}
+				if i+1 < nx {
+					if d := dist2[next+i+1] + w2; d < best {
+						best = d
+					}
+				}
+				if i > 0 {
+					if d := dist2[next+i-1] + w2; d < best {
+						best = d
+					}
+				}
+			}
+			dist2[row+i] = best
 		}
 	}
+	f := dist2
 	for i := range f {
 		// The centimetre offset is load-bearing: chamfer distances are
 		// sums of grid steps, so an iso value that is an exact multiple

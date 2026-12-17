@@ -254,6 +254,17 @@ func Run(plan *Plan, o RunOpts) (*RunResult, error) {
 
 		logf("%s: chart (%s)", t.key, t.kind)
 		cmd := exec.Command(o.Portolan, append([]string{"chart"}, spec.Argv...)...)
+		// Partition CPUs across concurrent chart children so K×N goroutines
+		// don't oversubscribe cores, and skip debug sidecars during headless
+		// global sync builds.
+		childProcs := runtime.NumCPU() / jobs
+		if childProcs < 1 {
+			childProcs = 1
+		}
+		cmd.Env = append(os.Environ(),
+			fmt.Sprintf("GOMAXPROCS=%d", childProcs),
+			"PORTOLAN_NO_DEBUG=1",
+		)
 		// Only the last line is ever reported, so keep a bounded tail: a
 		// chatty multi-hour chart child used to have its entire output
 		// buffered in this process for the length of the build.

@@ -15,15 +15,17 @@ import (
 // split there. Edges are way pieces between nodes; every piece appears as two
 // directed edges.
 type trackGraph struct {
-	nodes   []tgNode
-	edges   []tgEdge // directed; edges[2p] and edges[2p+1] are piece p
-	pieces  []*geo.Line
-	grid    *geo.Grid   // indexes pieces (line index == piece id)
-	turn    [][]float64 // turnDeg per directed edge, aligned with To-node's Out
-	tipRev  [][]bool    // switch-tip reversal per directed edge, aligned with turn
-	isXover []bool      // crossoverWays[edge.Way], snapshotted at build
-	isYard  []bool      // tagged yard steel, snapshotted at build
-	lvl     []int       // wayLevels[edge.Way], snapshotted at build
+	nodes      []tgNode
+	edges      []tgEdge // directed; edges[2p] and edges[2p+1] are piece p
+	pieces     []*geo.Line
+	grid       *geo.Grid   // indexes pieces (line index == piece id)
+	turn       [][]float64 // turnDeg per directed edge, aligned with To-node's Out
+	tipRev     [][]bool    // switch-tip reversal per directed edge, aligned with turn
+	isXover    []bool      // crossoverWays[edge.Way], snapshotted at build
+	isYard     []bool      // tagged yard steel, snapshotted at build
+	lvl        []int       // wayLevels[edge.Way], snapshotted at build
+	pieceLayer []uint8     // 0=rail, 1=street, 2=seaway, snapshotted at build
+	pieceClass []string    // wayRailClass[piece.Way], snapshotted at build
 }
 
 type tgNode struct {
@@ -200,10 +202,24 @@ func buildTrackGraph(tracks []bundle.Track) *trackGraph {
 	g.isXover = make([]bool, len(g.edges))
 	g.isYard = make([]bool, len(g.edges))
 	g.lvl = make([]int, len(g.edges))
+	g.pieceLayer = make([]uint8, len(g.pieces))
+	g.pieceClass = make([]string, len(g.pieces))
 	for e := range g.edges {
 		g.isXover[e] = crossoverWays[g.edges[e].Way]
 		g.isYard[e] = isYardWay(g.edges[e].Way)
 		g.lvl[e] = wayLevels[g.edges[e].Way]
+	}
+	for p := range g.pieces {
+		cls := wayRailClass[g.edges[2*p].Way]
+		g.pieceClass[p] = cls
+		switch cls {
+		case "street":
+			g.pieceLayer[p] = 1
+		case "seaway":
+			g.pieceLayer[p] = 2
+		default:
+			g.pieceLayer[p] = 0
+		}
 	}
 	for e := range g.edges {
 		outs := g.nodes[g.edges[e].To].Out

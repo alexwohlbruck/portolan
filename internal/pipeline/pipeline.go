@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/alexwohlbruck/portolan/internal/bundle"
@@ -259,8 +260,77 @@ func ChartCtx(ctx context.Context, o ChartOpts, logf func(string, ...any)) error
 	}
 	t0 := time.Now()
 
+	// Async background I/O for debug sidecars (yards, strands, paths, network):
+	// overlapped with downstream compute and joined before ChartCtx returns.
+	var (
+		ioWG  sync.WaitGroup
+		ioMu  sync.Mutex
+		ioErr error
+	)
+	defer ioWG.Wait()
+	bgIO := func(fn func() error) {
+		ioWG.Add(1)
+		go func() {
+			defer ioWG.Done()
+			if err := fn(); err != nil {
+				ioMu.Lock()
+				if ioErr == nil {
+					ioErr = err
+				}
+				ioMu.Unlock()
+			}
+		}()
+	}
+	waitIO := func() error {
+		ioWG.Wait()
+		return ioErr
+	}
+
+	// Launch GTFS load + ServiceInfo concurrently with OSM loading and yards.Build.
+	var (
+		feedWG    sync.WaitGroup
+		feed      *gtfs.Feed
+		feedErr   error
+		rail      []gtfs.Pattern
+		siWG      sync.WaitGroup
+		siMemo    *gtfs.ServiceInfo
+		siMemoErr error
+		drawable  func(gtfs.Route) bool
+	)
+	if o.GTFS != "" {
+		loadCover := d.Cover
+		if o.Scenario != "" {
+			loadCover = 1.01 // scenario selection replaces union pruning
+		}
+		drawable = func(r gtfs.Route) bool {
+			c := mode.Of(r.Type)
+			if c.Hidden() {
+				return false
+			}
+			if c == mode.Bus {
+				return o.Streets != ""
+			}
+			return c.Drawable()
+		}
+		load := func(r gtfs.Route) bool {
+			return drawable(r) || o.Stops != "" && mode.Of(r.Type) == mode.Bus
+		}
+		feedWG.Add(1)
+		go func() {
+			defer feedWG.Done()
+			feed, feedErr = loadFeeds(o, o.GTFS, loadCover, load)
+		}()
+		siWG.Add(1)
+		go func() {
+			defer siWG.Done()
+			siMemo, siMemoErr = LoadServiceInfo(o.GTFS)
+		}()
+	}
+
 	ways, svcWays, err := osm.LoadWithService(o.Rail)
 	if err != nil {
+		feedWG.Wait()
+		siWG.Wait()
 		return err
 	}
 	// Streets load up front because a bus-only operator has no rail at all:
@@ -269,6 +339,8 @@ func ChartCtx(ctx context.Context, o ChartOpts, logf func(string, ...any)) error
 	var sways []osm.Way
 	if o.Streets != "" {
 		if sways, err = osm.LoadStreets(o.Streets); err != nil {
+			feedWG.Wait()
+			siWG.Wait()
 			return err
 		}
 	}
@@ -276,6 +348,8 @@ func ChartCtx(ctx context.Context, o ChartOpts, logf func(string, ...any)) error
 	// stands in for the pools it would otherwise be centered on.
 	stopsOnly := len(ways) == 0 && len(sways) == 0
 	if stopsOnly && (o.Stops == "" || len(o.BBox) != 4) {
+		feedWG.Wait()
+		siWG.Wait()
 		return fmt.Errorf("no regular-service rail ways in %s and no street extract", o.Rail)
 	}
 	// The projection center comes from the REGULAR pool only — service
@@ -292,36 +366,11 @@ func ChartCtx(ctx context.Context, o ChartOpts, logf func(string, ...any)) error
 	if stopsOnly {
 		frame = geo.NewFrame(geo.LL{Lon: (o.BBox[0] + o.BBox[2]) / 2, Lat: (o.BBox[1] + o.BBox[3]) / 2})
 	}
-	var (
-		feed *gtfs.Feed
-		rail []gtfs.Pattern
-	)
 	if o.GTFS != "" {
-		loadCover := d.Cover
-		if o.Scenario != "" {
-			loadCover = 1.01 // scenario selection replaces union pruning
-		}
-		// rail filter at the load: the stop_times sweep (5.8M rows on Chicago,
-		// ~95% bus) skips foreign trips with one map miss, and bus shapes never
-		// parse. The kept patterns are identical — the same predicate re-runs
-		// below on what used to be the full set.
-		drawable := func(r gtfs.Route) bool {
-			c := mode.Of(r.Type)
-			if c.Hidden() {
-				return false
-			}
-			if c == mode.Bus {
-				return o.Streets != ""
-			}
-			return c.Drawable()
-		}
-		// Buses that cannot be drawn still load when there are stops to
-		// name: their signs take OSM names whether or not their lines draw.
-		load := func(r gtfs.Route) bool {
-			return drawable(r) || o.Stops != "" && mode.Of(r.Type) == mode.Bus
-		}
-		if feed, err = loadFeeds(o, o.GTFS, loadCover, load); err != nil {
-			return err
+		feedWG.Wait()
+		if feedErr != nil {
+			siWG.Wait()
+			return feedErr
 		}
 		for _, pat := range feed.Patterns {
 			if drawable(pat.Route) {
@@ -404,9 +453,10 @@ func ChartCtx(ctx context.Context, o ChartOpts, logf func(string, ...any)) error
 		logf("chart: %d yard regions, %.0f km yard steel (%.1fs)",
 			len(yix.Regions()), steel/1000, time.Since(ty).Seconds())
 	}
+	noDebug := os.Getenv("PORTOLAN_NO_DEBUG") != ""
 	stages.SetYards(yix)
-	if err := writeYards(o.Out+".yards.geojson", yix, frame); err != nil {
-		return err
+	if !noDebug {
+		bgIO(func() error { return writeYards(o.Out+".yards.geojson", yix, frame) })
 	}
 	lvls := map[string]int{}
 	for _, t := range tracks {
@@ -433,28 +483,32 @@ func ChartCtx(ctx context.Context, o ChartOpts, logf func(string, ...any)) error
 		cls[w.ID] = w.Tags["railway"]
 	}
 	stages.SetWayRailClass(cls)
-	strands := bundle.Chain(tracks, d.JoinTol)
-	logf("chart: %d rail ways (+%d street) → %d strands (%.1fs)",
-		len(tracks), len(streetTracks), len(strands), time.Since(t0).Seconds())
-	if err := writeStrands(o.Out+".strands.geojson", strands, frame); err != nil {
-		return err
-	}
 	if o.GTFS == "" {
+		strands := bundle.Chain(tracks, d.JoinTol)
+		logf("chart: %d rail ways (+%d street) → %d strands (%.1fs)",
+			len(tracks), len(streetTracks), len(strands), time.Since(t0).Seconds())
+		if err := writeStrands(o.Out+".strands.geojson", strands, frame); err != nil {
+			_ = waitIO()
+			return err
+		}
+		if err := waitIO(); err != nil {
+			return err
+		}
 		logf("chart: no GTFS — strands dump only")
 		return nil
 	}
-	// One parse for the whole build: LoadServiceInfo reads stop_times end
-	// to end (a gigabyte on the big feeds), and two sites below need it.
-	var (
-		siMemo    *gtfs.ServiceInfo
-		siMemoErr error
-		siLoaded  bool
-	)
+	// Strands dump is a debug sidecar when GTFS is present: run concurrently
+	// with MATCH/SPLIT instead of blocking the critical path (skipped when
+	// PORTOLAN_NO_DEBUG=1 for headless global sync builds).
+	if !noDebug {
+		strandsTracks := tracks
+		bgIO(func() error {
+			strands := bundle.Chain(strandsTracks, d.JoinTol)
+			return writeStrands(o.Out+".strands.geojson", strands, frame)
+		})
+	}
 	serviceInfo := func() (*gtfs.ServiceInfo, error) {
-		if !siLoaded {
-			siLoaded = true
-			siMemo, siMemoErr = LoadServiceInfo(o.GTFS)
-		}
+		siWG.Wait()
 		return siMemo, siMemoErr
 	}
 	// scenario selection runs BEFORE the bbox clip: clipping rewrites a
@@ -616,8 +670,9 @@ func ChartCtx(ctx context.Context, o ChartOpts, logf func(string, ...any)) error
 		return fmt.Errorf("MATCH: %.2f%% of matched arc is off its own shape, over the %.2f%% bar (--max-off-shape); worst: %s",
 			fid.Pct(), o.MaxOffShape, strings.Join(fid.Worst, "; "))
 	}
-	if err := writePaths(o.Out+".paths.geojson", paths, frame); err != nil {
-		return err
+	if !noDebug {
+		pathsSnap := append([]stages.Path(nil), paths...)
+		bgIO(func() error { return writePaths(o.Out+".paths.geojson", pathsSnap, frame) })
 	}
 	if o.ExportGTFS != "" && o.GTFS != "" {
 		if err := exportGTFS(o.ExportGTFS, o.GTFS, paths, frame, style.Active(), logf); err != nil {
@@ -700,14 +755,16 @@ func ChartCtx(ctx context.Context, o ChartOpts, logf func(string, ...any)) error
 	}
 	logf("split: %d nodes, %d edges (%.1fs)",
 		len(net.Nodes), len(net.Edges), time.Since(t0).Seconds())
-	if err := writeNetwork(o.Out, net, frame); err != nil {
-		return err
-	}
-	return layout(layoutIn{
+	bgIO(func() error { return writeNetwork(o.Out, net, frame) })
+	if err := layout(layoutIn{
 		ctx: ctx, o: o, d: d, frame: frame, t0: t0,
 		net: net, feed: feed, rail: railPaths, bus: busPaths,
 		pats: rail, acts: patActs, tracks: matchTracks, busSides: busSides, tramSides: tramSides,
-	}, logf)
+	}, logf); err != nil {
+		_ = waitIO()
+		return err
+	}
+	return waitIO()
 }
 
 // layoutIn is everything the drawing half of the pipeline needs, once

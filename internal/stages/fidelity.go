@@ -46,26 +46,36 @@ func ShapeFidelity(paths []Path, frame geo.Frame) Fidelity {
 		id  string
 		off float64
 	}
-	var f Fidelity
-	var worst []bad
-	for _, pa := range paths {
+	type patRes struct {
+		off, total, bridged float64
+		id                  string
+	}
+	results := make([]patRes, len(paths))
+	geo.ParForAll(0, len(paths), func(pi int) {
+		pa := paths[pi]
 		if pa.Guide != "" || pa.Line == nil || len(pa.Pattern.Shape) < 2 {
-			continue
+			return
 		}
 		pts := make([]geo.Pt, len(pa.Pattern.Shape))
 		for i, ll := range pa.Pattern.Shape {
 			pts[i] = frame.ToXY(ll)
 		}
 		shape := geo.NewLine(pts)
+		shapeLen := shape.Len()
+		lineLen := pa.Line.Len()
 		off := 0.0
 		total := 0.0
-		for arc := 0.0; arc <= pa.Line.Len(); arc += ds {
+		for arc := 0.0; arc <= lineLen; arc += ds {
 			// a walk is whole pieces, so it runs on past both terminals
 			// to the next junction; the terminal cut trims that later.
 			// Arc whose nearest shape point is the shape's own end is
 			// that overrun, not a statement about the match.
-			sa, d := shape.ProjectArc(pa.Line.AtArc(arc))
-			if sa <= 1 || sa >= shape.Len()-1 {
+			pt := pa.Line.AtArc(arc)
+			sa, d, ok := shape.ProjectArcCapped(pt, OffShape)
+			if !ok {
+				sa, d = shape.ProjectArc(pt)
+			}
+			if sa <= 1 || sa >= shapeLen-1 {
 				continue
 			}
 			total += ds
@@ -76,15 +86,27 @@ func ShapeFidelity(paths []Path, frame geo.Frame) Fidelity {
 		// a boat on open water is not a bridge over missing track: OSM
 		// maps few ferry lanes and a ferry rides its own shape between
 		// them by design, so only the rail and street layers count
+		bridged := 0.0
 		for _, st := range pa.Steps {
 			if st.Piece == -1 && st.Gap != nil && !st.OnTrack && patternLayer(pa.Pattern.Route.Type) != "seaway" {
-				f.Bridged += st.Gap.Len()
+				bridged += st.Gap.Len()
 			}
 		}
-		f.Off += off
-		f.Total += total
-		if off > 0 {
-			worst = append(worst, bad{pa.Pattern.Route.ID + "/" + pa.Pattern.ShapeID, off})
+		results[pi] = patRes{
+			off:     off,
+			total:   total,
+			bridged: bridged,
+			id:      pa.Pattern.Route.ID + "/" + pa.Pattern.ShapeID,
+		}
+	})
+	var f Fidelity
+	var worst []bad
+	for _, r := range results {
+		f.Off += r.off
+		f.Total += r.total
+		f.Bridged += r.bridged
+		if r.off > 0 {
+			worst = append(worst, bad{r.id, r.off})
 		}
 	}
 	sort.Slice(worst, func(a, b int) bool {

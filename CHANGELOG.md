@@ -5,6 +5,18 @@ still allowed to move between minor versions, and when it does it is said
 here plainly — a downstream renderer that pins pixel diffs cares about
 that more than it cares about the API.
 
+## 0.8.0
+
+### ~10x faster generation pipeline and smoother curves
+
+Geometry moves subtly in this release: under-tessellated curves are infilled with centripetal Catmull-Rom splines, and pinched junction V-corners in `FAIR` retry with a bounded cubic Bézier.
+
+- **Map matching (`MATCH`) ~15x faster.** Replaced per-pair Dijkstra and `map[[2]int]walkRes` lookups in Viterbi with lazily cached single-source bounded Dijkstra (`walkAllFrom`/`reachFrom`), forward-push DP over dense epoch-stamped arrays with `worstBest` early-out, pipelined bounded-window candidate precomputation, 4-byte DP backtrack storage, cached per-pattern convergence bonuses, and snapshotted `pieceLayer`/`pieceClass` on `trackGraph`.
+- **Spatial index (`internal/geo`).** Added a flat 2D CSR grid layout for city-scale extents (`≤ 2M` cells, automatic sparse map fallback for continental extracts), `Grid.NearProject` with exact `ceil(reach/cell)` scan radius, a zero-allocation short-line fast path (`≤ 32` vertices) and multi-cell fallback in `lineIndex`, and work-stealing `ParForAll`.
+- **Yard detection (`internal/yards`) ~10x faster.** Replaced `hullOutline` distance-field stamping with direct squared-distance mask stamping and parallelized per-track scoring, per-region hull/steel builds, and entrance/centerline generation.
+- **`SPLIT`, `ShapeFidelity`, and I/O.** Added dirty-edge caching across `Split`'s `refineEdges` passes, collapsed `edgeTwins` to a single `NearProject` pass, switched `ShapeFidelity` to `ProjectArcCapped` + `ParForAll`, replaced `osm.LoadWithService`/`LoadStreets` with a streaming single-pass `json.Decoder`, overlapped GTFS/OSM loading and async debug sidecar writes, and tuned `sync` child `GOMAXPROCS` + `PORTOLAN_NO_DEBUG=1` for global rebuilds.
+- **Curve smoothing (`FAIR`).** Added `infillCurves` (adaptive centripetal Catmull-Rom subdivision on sparse curves with pinned endpoints and deviation clamping) and lowered `FAIR`'s cubic Bézier retry threshold from `25°` to `10°` with a `25 m` proximity bound to smooth pinched junction V-elbows (such as the `M` at Bowery).
+
 ## 0.7.1
 
 ### Sync preflight no longer overwrites rail extracts with sparser cuts
