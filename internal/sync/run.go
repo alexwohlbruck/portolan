@@ -181,18 +181,18 @@ func Run(plan *Plan, o RunOpts) (*RunResult, error) {
 		}
 	}
 
-	var tasks []task
+	var feedTasks, groupTasks []task
 	for _, k := range plan.Standalone {
-		tasks = append(tasks, task{k, taskStandalone})
+		feedTasks = append(feedTasks, task{k, taskStandalone})
 	}
 	for _, k := range plan.Overlays {
-		tasks = append(tasks, task{k, taskOverlay})
+		feedTasks = append(feedTasks, task{k, taskOverlay})
 	}
 	for _, k := range plan.MemberPyramids {
-		tasks = append(tasks, task{k, taskMember})
+		feedTasks = append(feedTasks, task{k, taskMember})
 	}
 	for _, k := range plan.Groups {
-		tasks = append(tasks, task{k, taskGroup})
+		groupTasks = append(groupTasks, task{k, taskGroup})
 	}
 
 	var (
@@ -400,7 +400,11 @@ func Run(plan *Plan, o RunOpts) (*RunResult, error) {
 		}
 		wg.Wait()
 	}
-	pool(tasks)
+	// Run member/standalone feeds before groups so verifyGroup always compares
+	// a group build against freshly rebuilt member .geojson files instead of
+	// racing with concurrent member-pyramid rebuilds.
+	pool(feedTasks)
+	pool(groupTasks)
 	// wave 2: members restored by a dropped group. Their standalone
 	// builds usually still stand from before the group absorbed them, in
 	// which case the clean-skip catches them in milliseconds.
